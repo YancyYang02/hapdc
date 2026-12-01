@@ -1,5 +1,66 @@
 # Changelog
 
+## 0.7.0 (2026-12-01)
+
+Second external review of the LRD module (the corrections were first applied in
+the analysis scripts, then carried into the package here; regression tests in
+`tests/test_lrd_v070.py`).
+
+- LRD is computed only when every additive haplotype contrast of the unit is
+  identifiable beyond the covariates (`dfa = nk - 1`); otherwise `lrd_testable
+  = 0` with `lrd_reason`, and the scan marks LRD/DOM1 invalid (L/LD/LM fall back
+  to `A_joint`). dev1 tested units with partially collinear covariates, with
+  results that depended on how the covariates were parameterised.
+- Diplotype product columns and the `k_plug` recoding are built per haplotype
+  copy (`core.copy_membership`, `core.diplotype_products`); with tied rare
+  copies (fractional membership) dev1's dosage products were not indicators.
+- `k_plug` is NaN unless every recoded genotype class has an expected count of
+  at least 5 (`k_plug_reason`, `n_hom_A`, `n_het`, `n_hom_B`, `k_extrapolated`).
+- Bootstrap: residuals resampled in symmetric whitened coordinates (invariant
+  to eigenvector signs/rotations); one generator per unit seeded by the seed,
+  unit coordinates and phenotype (independent of locus order); the primary and
+  ANCHOR rows share one bootstrap when they are the same unit.
+- `stable()` is false without a bootstrap (dev1 returned true for
+  `--dominance-boot 0` and so emitted labels).
+- Labels: `mode` is replaced by `mode_point_estimate` and `mode_resolved`
+  (whole 95% interval in one category and split agreement >= 0.90), plus
+  `k_direction`; the two-group split, its margin over the runner-up and its
+  bootstrap agreement are exported. The BH family is the testable loci.
+
+## 0.7.0.dev1 (2026-11-28; fixes from the external review of the LRD module)
+
+- LRD orientation: when the derived additive effect `a` of the two-group split
+  is negative (strong over-/under-dominance), the allele labels are swapped
+  (`a -> -a`, `P -> 1 - P`) and `k = d/|a|`. dev0 returned `k = NaN` or a
+  wrongly signed `k` in this regime. `k_plug` likewise uses `|a|`.
+- Documentation no longer calls `k` a lower bound: under incomplete tagging the
+  bias can go either way (exact counterexample in the README and tests).
+- `merge`: every `sig_bonf_<V>` column is refreshed from `P_<V>` against the
+  merged threshold (dev0 refreshed only the D flag, so `--dominance` on a
+  merged table could select loci from per-chromosome flags). The summary gains
+  `n_sig_extra`.
+- `--dominance`: loci whose lead p-value is not reproduced get diagnostics only
+  (no q-value, call, `k` or mode); dev0 ran them through BH labelling.
+- `--dominance --chrom`: the summary counts the loci of this run (`n_loci`)
+  separately from the table (`n_loci_in_table`) and lists chromosomes not run.
+- README: the reproduction tolerance stated is the one the code uses
+  (|log p ratio| < 1e-4); package metadata version now matches `__version__`.
+- tests/test_lrd_review_20261128.py: seven regression tests; five fail on dev0.
+
+
+- `ms --dominance ANCHORS_TSV`: mode-of-inheritance characterisation of
+  detected loci by the latent rank-one dominance (LRD) model, in the new module
+  `hapdc.lrd`. It adds no detections. Significant anchors of the detection
+  statistic (default `M`) are merged into loci. The lead p-value of each locus
+  is recomputed and must match the stored value. At the lead unit the command
+  reports the 1-df non-additivity test `DOM1`, theta, the dominance ratio
+  `k = d/a` with a bootstrap CI, a BH call over the loci, and a pre-specified
+  mode label. Output files are `<trait>.dominance.tsv` and `.dominance.json`.
+- README documents `--variants` (`M`, `X`, `LD`, `L`, `LM`, `Y`).
+- New tests in `tests/test_lrd.py`: label boundaries, BH, recovery of the
+  carrier partition, recovery of k under recessive and dominant simulation,
+  DOM1 calibration under additivity, bootstrap CI and stability rule.
+
 ## 0.6.8
 
 - `prep` records the sample identifier mode and passes it to phenotype and

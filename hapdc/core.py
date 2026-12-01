@@ -127,8 +127,10 @@ def window_design(H, minf=0.05, minc=5):
         nsmall += float(mv.sum())
     order = big[np.argsort(-cc[big], kind="stable")]
     C = M[:, order]
+    # ck, cl: the two haplotype classes (ck <= cl) of each retained cell, in
+    # column order of C (used by the mode-of-inheritance dictionary, MODEMAX)
     return dict(dos=dos, C=C, nk=nk, ncell=len(order), nrare=nrare,
-                nsmall=int(round(nsmall)))
+                nsmall=int(round(nsmall)), ck=iu[order].astype(int), cl=ju[order].astype(int))
 
 class AnalysisFailed(ValueError):
     """The trait cannot be analysed (no phenotypic variation, no residual
@@ -580,3 +582,57 @@ def jitter_blocks(blocks, m, step=1):
         ns, ne = min(m - 1, s + step), max(min(m, e - step), min(m, s + step))
         narrow.append((ns, max(ne, ns + 1)))
     return [list(blocks), wide, narrow]
+
+
+def copy_membership(H, minf=0.05):
+    """Per-copy haplotype class membership of a window (used by the LRD layer).
+
+    Returns (a1, a2, seqs): a1, a2 are (n, nk) memberships of the first and the
+    second haplotype copy of each individual, built with exactly the class
+    rule of window_design (classes >= minf ordered by count; rare haplotypes
+    to the nearest retained class, exact ties shared equally), so that
+    a1 + a2 equals window_design(...)["dos"]. seqs are the allele strings of
+    the retained classes.
+    """
+    H = np.ascontiguousarray(H, dtype=np.uint8)
+    nh = H.shape[0]
+    packed = np.ascontiguousarray(np.packbits(H, axis=1))
+    vv = packed.view(np.dtype((np.void, packed.shape[1]))).ravel()
+    _, first, inv, cnt = np.unique(vv, return_index=True, return_inverse=True, return_counts=True)
+    inv = np.asarray(inv).ravel()
+    keep = np.where(cnt / nh >= minf)[0]
+    keep = keep[np.argsort(-cnt[keep], kind="stable")]
+    nk = len(keep)
+    A = np.zeros((len(cnt), nk))
+    A[keep, np.arange(nk)] = 1.0
+    rare = np.setdiff1d(np.arange(len(cnt)), keep)
+    if len(rare) and nk:
+        Kh = H[first[keep]].astype(np.float64)
+        Hr = H[first[rare]].astype(np.float64)
+        dist = np.rint(Hr @ (1.0 - Kh).T + (1.0 - Hr) @ Kh.T)
+        ck = cnt[keep].astype(np.float64)
+        near = dist == dist.min(1, keepdims=True)
+        score = np.where(near, ck[None, :], -1.0)
+        tied = score == score.max(1, keepdims=True)
+        A[rare] = tied / tied.sum(1, keepdims=True)
+    Ah = A[inv]
+    seqs = ["".join(map(str, H[first[k]].tolist())) for k in keep]
+    return Ah[0::2], Ah[1::2], seqs
+
+
+def diplotype_products(a1, a2):
+    """Diplotype indicator columns built per haplotype copy.
+
+    Column (a, b), a < b: a1_a * a2_b + a1_b * a2_a (a/b heterozygote);
+    column (a, a): a1_a * a2_a (a/a homozygote). For 0/1 membership these equal
+    dos_a * dos_b and (dos_a^2 - dos_a) / 2. With fractional membership of a
+    tied rare copy they stay the expected indicators, which the dosage products
+    are not (0.7.0; 0.7.0.dev1 used the dosage products).
+    Returns (Z, ia, ib).
+    """
+    nk = a1.shape[1]
+    ia, ib = np.triu_indices(nk)
+    Z = a1[:, ia] * a2[:, ib] + a1[:, ib] * a2[:, ia]
+    dg = ia == ib
+    Z[:, dg] = a1[:, ia[dg]] * a2[:, ia[dg]]
+    return Z, ia, ib

@@ -209,6 +209,136 @@ equally among its units, so that no scale dominates because it has many
 units. Every anchor contributes exactly one p-value, which is what the
 Bonferroni correction below counts.
 
+## Additional statistics (`--variants`)
+
+`D` (column `P`) is always computed. `--variants M,LD,...` adds one column
+`P_<v>` and one Bonferroni flag `sig_bonf_<v>` per extra statistic, computed
+from the same units, the same null-model fit and the same anchor combination:
+
+| variant | unit statistics combined by ACAT |
+| --- | --- |
+| `M` | `A_joint`, `CELL_F`, `SACAT`, `NADD_F` and `MODEMAX` (recommended detection statistic) |
+| `X` | `MODEMAX` alone (exploratory) |
+| `LD` | the four of `D` plus `DOM1` |
+| `L`, `LM` | `A_joint` replaced by the LRD test (with or without `MODEMAX`) |
+| `Y` | the LRD test alone (exploratory) |
+
+`MODEMAX` is the largest |t| over a prespecified dictionary of
+one-degree-of-freedom mode-of-inheritance directions (additive, recessive,
+heterozygote and carrier indicators of each retained haplotype, and recessive
+action of pairs of haplotypes). Its p-value is the Hunter-Worsley union bound,
+which is never below the exact p-value, so the test is valid under any
+dependence among the directions.
+
+## Mode of inheritance of detected loci (`--dominance`)
+
+```bash
+hapdc ms out/prep out/ms0 0 --variants M                       # detection
+hapdc ms out/prep out/ms0 0 --variants M \
+      --dominance out/ms0/<trait>.anchors.tsv                    # characterisation
+```
+
+The second call must use the same data and options as the scan that wrote the
+anchor table. It adds no detections. The significant anchors of the detection
+statistic (`--dominance-stat`, default `M`) are merged into loci when closer
+than `--dominance-gap` bp (default 1 Mb). For each locus the anchor with the
+smallest p-value (the lead) is re-scanned, and its p-value must match the
+stored one (|log p_re - log p_stored| < 1e-4 for both the detection statistic
+and D). A locus that fails this check is written with `reproduced = False` and
+reproduction diagnostics only (no q-value, call, `k` or mode), is left out of
+the multiple-testing correction, and makes the command exit with status 2.
+With `--chrom`, only loci on the listed chromosomes are analysed; the summary
+records `n_loci` (loci of this run), `n_loci_in_table` and the chromosomes not run.
+
+At the lead anchor, the haplotype unit with the smallest additive p-value
+(`pA`; this choice uses only the additive fit) is examined with the latent
+rank-one dominance (LRD) model:
+
+* Theory. A single untyped biallelic causal variant carried by a subset of the
+  haplotype classes, with additive value `a` and dominance deviation `d`,
+  produces diplotype dominance deviations that are all proportional to the
+  product of the additive haplotype effects:
+  `delta_ij = theta * alpha_i * alpha_j`, with `theta = -2 d / alpha*^2`. The
+  carrier set does not need to be known.
+* `pDOM1`: one-degree-of-freedom F test of the column
+  `alpha_hat[h1] * alpha_hat[h2]` added to the additive haplotype model (the
+  Tukey non-additivity test applied to the two haplotypes of a diploid). It
+  uses the same kinship, covariates and phenotype transform as the scan.
+* `theta`, `astar`, `P`: the fitted coefficient, the additive effect and the
+  carrier frequency of the best frequency-weighted two-group split of
+  `alpha_hat`. From these, `d = -theta * astar^2 / 2`, `a = astar - d (1 - 2P)`
+  and `k = d / |a|`. The higher-mean group of the split need not carry the
+  trait-increasing allele (under strong over- or under-dominance it does not);
+  when the derived `a` is negative the labels are swapped (`a -> -a`,
+  `P -> 1 - P`, `d` unchanged), so `k` and `P` refer to the trait-increasing
+  allele. `k` is undefined only when `a = 0`.
+* `k_lo`, `k_hi`: 2.5% and 97.5% percentiles of `k` over `--dominance-boot`
+  residual bootstrap replicates (default 500). Residuals are resampled by
+  individual in symmetric whitened coordinates, so the interval does not depend
+  on the signs or rotation of the kinship eigenvectors. Each unit has its own
+  generator seeded by `--seed`, the unit coordinates and the phenotype, so the
+  result does not depend on the order of loci; a unit that is both the primary
+  and the ANCHOR unit is bootstrapped once (`anchor_same_unit_as_primary`).
+* `k_plug` is `d/|a|` from regressing on the recoded two-group genotype
+  (descriptive). It is NaN, with `k_plug_reason`, unless each recoded genotype
+  class (`n_hom_A`, `n_het`, `n_hom_B`) has an expected count of at least 5 and
+  the recoded columns are identifiable beyond the covariates.
+* Diplotype product columns are built per haplotype copy. A rare haplotype
+  copy whose nearest retained classes are exactly tied is shared between them
+  (see the haplotype design); the product columns are then its expected
+  diplotype indicators (`nfrac_copies` counts such copies).
+* LRD is defined only when every additive haplotype contrast of the unit is
+  identifiable beyond the covariates (`dfa = nk - 1`). Otherwise `lrd_testable`
+  is 0, `lrd_reason` says why, and no `pDOM1`, `k`, q-value or label is given;
+  in the scan the L/LD/LM variants fall back to `A_joint` for that unit.
+
+`k` is the dominance ratio of the best two-group haplotype partition, not of
+the causal variant. Under incomplete tagging it is biased, and the bias can go
+in either direction: it is NOT a bound on the causal `k` (for example, marker
+classes at frequency 0.8 and 0.2 that carry the causal allele with probability
+0.4 and 1.0, and a causal `k = 2`, give an expected `k` of 6).
+
+Non-additivity is called (`nonadditive = 1`) when the Benjamini-Hochberg
+q-value of `pDOM1`, taken over the reproduced and testable loci of the run, is
+at most `--dominance-fdr` (default 0.05). The categories of `k` are:
+
+| k | label |
+| --- | --- |
+| below -1.25 | under-dominance-like |
+| -1.25 to below -0.5 | recessive-like |
+| -0.5 to 0.5 | partial/intermediate |
+| above 0.5 to 1.25 | dominant-like |
+| above 1.25 | over-dominance-like |
+
+For a called locus:
+
+* `k_stable` is 1 when a bootstrap was run, at least 50% of replicates are
+  finite and at most 20% have |k| > 5. Without a bootstrap (`--dominance-boot 0`)
+  `k` is never stable.
+* `k_direction` (stable calls only): `k>0` if `k_lo > 0`, `k<0` if `k_hi < 0`,
+  otherwise `interval includes 0`.
+* `mode_point_estimate`: the category of the point estimate `k` (stable calls
+  only). It is a point-estimate label and should be described as such.
+* `mode_resolved`: the category only if `k` is stable, the whole 95% interval
+  lies inside one category and the two-group split is chosen in at least 90%
+  of bootstrap replicates (`split_boot_agree`); otherwise
+  `unresolved: <reason>`. The split itself is reported as
+  `split_high_haplotypes` (allele strings of the high group), with the
+  retained classes, their frequencies, and the relative margin over the
+  runner-up split (`split_gap_rel`).
+
+The ANCHOR-scale unit is reported in the `anchor_*` columns as a sensitivity
+result.
+
+Output: `<trait>.dominance.tsv`, one row per locus, with columns `locus`,
+`chrom`, `start`, `end`, `n_anchors`, `lead_start`, `lead_end`, `lead_p`,
+`lead_p_recomputed`, `reproduced`, the unit (`scale`, `unit_start`,
+`unit_end`, `nk`, `dfa`), the statistics above, `q_DOM1`, `nonadditive`,
+`k_stable`, `k_direction`, `mode_point_estimate`, `mode_resolved`, the split
+columns and the `anchor_*` columns. `<trait>.dominance.json` records the
+counts, the label rule and the provenance, including the MD5 of the anchor
+table.
+
 ## Thresholds
 
 The default is Bonferroni over the number of anchors. For a genome-wide

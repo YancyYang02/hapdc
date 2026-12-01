@@ -275,16 +275,30 @@ def _ms_chrom(ch):
     units += [(int(j), int(j) + 1) for j in np.where(~cov)[0]]; units.sort()
     anc = M.anchors(units, a.anchor_min)
     meta = [g["markers"][j] for j in cols]
-    sc = scan.Scan(H, meta, g["U"], g["S"], g["yt"], minf=a.minf, minc=a.minc, covar=g["C"],
+    U_, S_ = g["U"], g["S"]
+    kd = g.get("kern")
+    if kd is not None and kd["loco"]:
+        # LOCO: genome-wide sums minus this chromosome's own contribution
+        from . import kernels as KR
+        A_c, m_c, D_c, dd_c = KR._contrib(H, cols, kd["thin"], kd["maf"])
+        KA, KD = KR.from_sums(kd["A"] - A_c, kd["m"] - m_c, kd["D"] - D_c, kd["dden"] - dd_c)
+        S_, U_ = KR.eig(KR.combine(KA, KD, kd["rho"]))
+    sc = scan.Scan(H, meta, U_, S_, g["yt"], minf=a.minf, minc=a.minc, covar=g["C"],
                    covar_policy="error")
+    extra = tuple(g.get("extra", ()))
+    dom = g.get("dom")
+    if dom is not None:
+        from . import lrd as LR
+        recs = LR.chrom_records(sc, anc, p, dom["loci"].get(ch, []), extra, dom["stat"], dom["B"], a.seed)
+        return ch, recs, len(cols), len(anc)
     rows = []
     for lo in range(0, len(anc), a.chunk):
-        r = M.ms_scan(sc, anc, which=range(lo, min(lo + a.chunk, len(anc))), variants=("D",), nadd=True, nadds=False)
+        r = M.ms_scan(sc, anc, which=range(lo, min(lo + a.chunk, len(anc))), variants=("D",) + extra, nadd=True, nadds=False)
         for k, i in enumerate(r["which"]):
             a0, e0, _ = anc[i]; bu = r["best_unit"]["D"][k]
             rows.append((ch, int(p[a0]), int(p[e0 - 1]), e0 - a0, float(r["P_MS"]["D"][k, 0]),
                          str(r["best_scale"]["D"][k]), int(p[bu[0]]), int(p[max(bu[1] - 1, 0)]),
-                         float(r["P_NADD"][k, 0])))
+                         float(r["P_NADD"][k, 0])) + tuple(float(r["P_MS"][v][k, 0]) for v in extra))
     return ch, rows, len(cols), len(anc)
 
 
@@ -352,6 +366,51 @@ def cmd_ms(a):
         return EXIT_FAILED
 
 
+_EXTRA_VARIANTS = ("M", "L", "LM", "LD", "X", "Y")
+
+
+def _parse_variants(txt):
+    """--variants: D is always computed (column P); others add P_<v> columns."""
+    v = [x.strip() for x in str(txt or "D").split(",") if x.strip()]
+    bad = [x for x in v if x != "D" and x not in _EXTRA_VARIANTS]
+    if bad:
+        raise SystemExit("--variants: unknown %s (choose from D,%s)" % (",".join(bad), ",".join(_EXTRA_VARIANTS)))
+    return tuple(dict.fromkeys(x for x in v if x != "D"))
+
+
+def _build_kernels(a, Hall, hrow, chrom, idx, C, y):
+    """Null-model kernels from the phased haplotypes (kernels.py): additive (A) or
+    additive + dominance (AD, rho by profile REML on the genome-wide kernels),
+    optionally leave-one-chromosome-out (sums minus the tested chromosome)."""
+    from . import kernels as KR
+    thin, maf = int(a.kernel_thin), float(a.kernel_maf)
+    kind = "A" if a.kernel in ("prep", "A") else "AD"
+    n = len(idx)
+    A = np.zeros((n, n)); D = np.zeros((n, n)); m = 0; dden = 0.0
+    for ch in dict.fromkeys(chrom.tolist()):
+        cols = np.where(chrom == ch)[0]
+        blk = np.asarray(Hall[:, cols[0]:cols[-1] + 1])
+        H = np.ascontiguousarray(blk[hrow][:, cols - cols[0]])
+        a_, m_, d_, dd_ = KR._contrib(H, cols, thin, maf)
+        A += a_; m += m_; D += d_; dden += dd_
+    KA, KD = KR.from_sums(A, m, D, dden)
+    rho, lrt = 0.0, 0.0
+    if kind == "AD":
+        yy = y[idx].astype(float)
+        if a.transform == "int" and len(np.unique(yy)) > 2:
+            from scipy.stats import rankdata, norm
+            yy = norm.ppf((rankdata(yy) - 0.375) / (len(yy) + 0.25))
+        X = (np.ones((n, 1)) if C is None else
+             np.column_stack([np.ones(n), core.standardize_covariates(C[idx])[0]]))
+        fr = KR.fit_rho(KA, KD, yy, X)
+        rho, lrt = fr["rho"], fr["lrt"]
+    S, U = KR.eig(KR.combine(KA, KD, rho))
+    print("null kernel %s%s: %d markers (thin %d, maf > %g), dominance share rho=%.3f (LRT %.2f)"
+          % (kind, " LOCO" if a.loco else "", m, thin, maf, rho, lrt), flush=True)
+    return dict(kind=kind, loco=bool(a.loco), A=A, m=m, D=D, dden=dden, rho=rho, rho_lrt=lrt,
+                thin=thin, maf=maf, S=S, U=U)
+
+
 def _cmd_ms(a):
     """Multi-scale anchor scan with unit statistic D; Bonferroni over anchors."""
     from . import ms as M
@@ -400,6 +459,35 @@ def _cmd_ms(a):
     hrow = np.sort(np.concatenate([2 * keep_rows[idx], 2 * keep_rows[idx] + 1]))
     chrom = np.array([str(x[0]) for x in markers]); pos = np.array([int(x[2]) for x in markers])
     chroms = _select_chroms(list(dict.fromkeys(chrom.tolist())), a.chrom)
+    extra = _parse_variants(getattr(a, "variants", "D"))
+    dom = None
+    if getattr(a, "dominance", None):
+        from . import lrd as LR
+        st = a.dominance_stat
+        if st != "D" and st not in _EXTRA_VARIANTS:
+            raise SystemExit("--dominance-stat: unknown %s" % st)
+        if st != "D" and st not in extra:
+            extra = extra + (st,)
+        loci = LR.select_loci(a.dominance, st, a.dominance_gap)
+        byc = {}
+        for L in loci:
+            byc.setdefault(L["chrom"], []).append(L)
+        keyset = {_chrom_key(c) for c in byc}
+        chroms = [c for c in chroms if _chrom_key(c) in keyset]
+        byc = {c: byc[next(k for k in byc if _chrom_key(k) == _chrom_key(c))] for c in chroms}
+        n_run = sum(len(v) for v in byc.values())
+        dom = dict(loci=byc, stat=st, B=int(a.dominance_boot), n=n_run, n_table=len(loci),
+                   chroms=[str(c) for c in chroms],
+                   chroms_skipped=sorted({str(L["chrom"]) for L in loci} - {str(L["chrom"]) for v in byc.values() for L in v}))
+        print("dominance mode: %d loci significant for %s in %s (merge gap %d bp); %d on the %d "
+              "chromosome(s) of this run" % (len(loci), st, a.dominance, a.dominance_gap, n_run, len(chroms)), flush=True)
+    kern = None
+    kinfo = dict(kernel="prep", loco=False)
+    if getattr(a, "kernel", "prep") != "prep" or getattr(a, "loco", False):
+        kern = _build_kernels(a, Hall, hrow, chrom, idx, C, y)
+        kinfo = dict(kernel=kern["kind"], loco=kern["loco"], rho=kern["rho"], rho_lrt=kern["rho_lrt"],
+                     thin=kern["thin"], maf=kern["maf"], n_markers_kernel=int(kern["m"]))
+        S, U = kern.pop("S"), kern.pop("U")
     tname = a.trait_name or meta_j["traits"][a.trait]
     a._tname = tname
     print("trait %s: n=%d of %d, chromosomes %s" % (tname, len(idx), len(ids), chroms), flush=True)
@@ -435,7 +523,9 @@ def _cmd_ms(a):
     rows = []
     t0 = time.time()
     ctx = dict(Hall=Hall, hrow=hrow, chrom=chrom, pos=pos, markers=markers, U=U, S=S, yt=yt,
-               C=C[idx] if C is not None else None, a=a)
+               C=C[idx] if C is not None else None, a=a, extra=extra, kern=kern, dom=dom)
+    if dom is not None and not chroms:
+        print("dominance mode: no significant loci; nothing to characterise", flush=True)
     jobs = max(1, min(int(getattr(a, "jobs", 1) or 1), len(chroms)))
     if jobs == 1:
         _MS_CTX.update(ctx)
@@ -456,6 +546,8 @@ def _cmd_ms(a):
                 print("chr %s: %d markers, %d anchors, %.0fs" % (ch_, nm, na, time.time() - t0), flush=True)
         for ch in chroms:
             rows += res[ch]
+    if dom is not None:
+        return _write_dominance(a, out, tname, rows, dom)
     NA = len(rows)
     nonfin = [r_ for r_ in rows if not np.isfinite(r_[4])]
     if nonfin:
@@ -482,11 +574,13 @@ def _cmd_ms(a):
               flush=True)
     path = os.path.join(out, "%s.anchors.tsv" % tname)
     with open(path, "w") as f:
-        f.write("chrom\tstart_bp\tend_bp\tn_markers\tP\tlead_scale\tlead_unit_start\tlead_unit_end\tP_nonadditive\tsig_bonf\n")
+        f.write("chrom\tstart_bp\tend_bp\tn_markers\tP\tlead_scale\tlead_unit_start\tlead_unit_end\tP_nonadditive\tsig_bonf"
+                + "".join("\tP_%s\tsig_bonf_%s" % (v, v) for v in extra) + "\n")
         for rw in rows:
             # 17 significant digits: the table round-trips to the in-memory
             # double, so `merge` and any reader reach the same decisions.
-            f.write("%s\t%d\t%d\t%d\t%.17g\t%s\t%d\t%d\t%.17g\t%d\n" % (rw + (int(rw[4] < thr),)))
+            f.write("%s\t%d\t%d\t%d\t%.17g\t%s\t%d\t%d\t%.17g\t%d" % (rw[:9] + (int(rw[4] < thr),))
+                    + "".join("\t%.17g\t%d" % (pv, int(pv < thr)) for pv in rw[9:]) + "\n")
     json.dump(dict(trait=tname, status="completed", n=int(len(idx)), n_anchors=NA, n_tests_bonf=n_tests, chrom=a.chrom, threshold_bonf=thr, n_sig=int(sum(r_[4] < thr for r_ in rows)),
                    lambda_gc=_lam, lambda_ref=(list(lam_ref) if lam_ref is not None else None),
                    anchor_min=a.anchor_min,
@@ -497,6 +591,9 @@ def _cmd_ms(a):
                    covar_rank_policy=a.covar_rank, transform=("int" if (a.transform == "int" and len(np.unique(y[idx])) > 2) else "none"),
                    kernel_power_option=a.kernel_power, n_tests_source=("--n-tests" if a.n_tests else "anchors scanned"),
                    elapsed_s=round(time.time() - t0, 1),
+                   **({} if not extra else dict(variants_extra=list(extra),
+                                                n_sig_extra={v: int(sum(r_[9 + j] < thr for r_ in rows)) for j, v in enumerate(extra)})),
+                   **({} if kern is None else dict(null_kernel=kinfo)),
                    provenance=_provenance(a, [os.path.join(a.data, f) for f in
                                               ("meta.json", "markers.json", "hap.npy", "traits.npy", "K_keep.npy", "keep.npy")]
                                           + ([a.covar] if a.covar else []),
@@ -504,6 +601,48 @@ def _cmd_ms(a):
               open(os.path.join(out, "%s.summary.json" % tname), "w"), indent=1)
     print("ms done: %d anchors, threshold %.3g, %d significant -> %s" % (NA, thr, sum(r_[4] < thr for r_ in rows), path))
     return 0
+
+
+def _write_dominance(a, out, tname, recs, dom):
+    """OUT/<trait>.dominance.tsv (+ .dominance.json): one row per locus."""
+    from . import lrd as LR
+    recs = sorted(recs, key=lambda r: (_chrom_key(r["chrom"]), r["lead_start"]))
+    bad = [r for r in recs if not r.get("reproduced", False)]
+    good = [r for r in recs if r.get("reproduced", False)]
+    rows = LR.finish(good, dom["B"], a.dominance_fdr) + LR.diagnostic_rows(bad)
+    n_done = len(recs)
+    if n_done != dom["n"]:
+        raise SystemExit("dominance: %d targets on the chromosomes of this run but %d records" % (dom["n"], n_done))
+    path = os.path.join(out, "%s.dominance.tsv" % tname)
+    with open(path, "w") as f:
+        f.write("\t".join(LR.COLS) + "\n")
+        for rw in rows:
+            f.write("\t".join(("%.6g" % v) if isinstance(v, float) else ("" if v is None else str(v)) for v in rw) + "\n")
+    ci = LR.COLS.index
+    nadd = sum(1 for rw in rows[:len(good)] if rw[ci("nonadditive")] == 1)
+    modes, modes_pe = {}, {}
+    for rw in rows[:len(good)]:
+        if rw[ci("mode_resolved")]:
+            modes[rw[ci("mode_resolved")]] = modes.get(rw[ci("mode_resolved")], 0) + 1
+        if rw[ci("mode_point_estimate")]:
+            modes_pe[rw[ci("mode_point_estimate")]] = modes_pe.get(rw[ci("mode_point_estimate")], 0) + 1
+    json.dump(dict(trait=tname, anchors_table=a.dominance, statistic=dom["stat"], merge_gap_bp=a.dominance_gap,
+                   n_loci_in_table=dom.get("n_table", dom["n"]), n_loci=dom["n"],
+                   chromosomes_run=dom.get("chroms"), chromosomes_not_run=dom.get("chroms_skipped", []),
+                   n_reproduced=len(good), n_not_reproduced=len(bad),
+                   bootstrap=dom["B"], seed=a.seed, fdr=a.dominance_fdr, n_nonadditive=nadd, modes_resolved=modes, modes_point_estimate=modes_pe,
+                   lrd_version="0.7.0", split_agree_min=LR.SPLIT_AGREE_MIN, minc_plug=LR.MINC_PLUG,
+                   mode_rule=LR.MODE_TABLE,
+                   note="Characterises loci detected by the detection statistic; adds no detections. "
+                        "Loci whose lead p-values were not reproduced (different data or options) are listed "
+                        "last with diagnostics only (no q-value, call, k or mode) and excluded from the BH "
+                        "correction. n_loci counts the targets on the chromosomes of this run; n_loci_in_table "
+                        "counts all loci of the anchor table.",
+                   provenance=_provenance(a, [os.path.join(a.data, "meta.json"), a.dominance], roles=["prep", "anchors"])),
+              open(os.path.join(out, "%s.dominance.json" % tname), "w"), indent=1)
+    print("dominance done: %d loci (%d reproduced), %d non-additive at BH %.2g -> %s"
+          % (dom["n"], len(good), nadd, a.dominance_fdr, path), flush=True)
+    return 0 if not bad else EXIT_FAILED
 
 
 # ---------------------------------------------------------------- merge
@@ -567,6 +706,18 @@ def cmd_merge(a):
     thr = a.alpha / len(rows)
     for r, pv in zip(rows, P):
         r[isg] = str(int(pv < thr))
+    # every extra statistic carries its own flag (sig_bonf_<V> from P_<V>); all of
+    # them are refreshed against the merged threshold (0.7.0.dev0 refreshed only D)
+    n_sig_extra = {}
+    for j, h in enumerate(hdr):
+        if h.startswith("sig_bonf_") and ("P_" + h[len("sig_bonf_"):]) in hdr:
+            v = h[len("sig_bonf_"):]; jp = hdr.index("P_" + v)
+            Pv = np.array([float(r[jp]) for r in rows])
+            if not np.isfinite(Pv).all() or ((Pv < 0) | (Pv > 1)).any():
+                raise SystemExit("P_%s in the input tables must be finite and lie in [0, 1]" % v)
+            for r, pv in zip(rows, Pv):
+                r[j] = str(int(pv < thr))
+            n_sig_extra[v] = int((Pv < thr).sum())
     out, sum_path = _merge_paths(a.out)
     src = {os.path.realpath(os.path.abspath(p)) for p in a.tables}
     if {os.path.realpath(os.path.abspath(out)), os.path.realpath(os.path.abspath(sum_path))} & src:
@@ -593,7 +744,7 @@ def cmd_merge(a):
     if len(traits) > 1:
         print("WARNING: merging tables of different traits: %s" % traits, flush=True)
     js = dict(tables=[os.path.realpath(os.path.abspath(p)) for p in a.tables], n_anchors=len(rows),
-              threshold_bonf=thr, n_sig=int((P < thr).sum()), lambda_gc=lam, alpha=a.alpha, shards=shards,
+              threshold_bonf=thr, n_sig=int((P < thr).sum()), n_sig_extra=n_sig_extra, lambda_gc=lam, alpha=a.alpha, shards=shards,
               low_precision_tables=[os.path.realpath(os.path.abspath(p)) for p in low_prec],
               provenance=_provenance(a, list(a.tables) + sfiles, roles=["table"] * len(a.tables) + sroles))
     # Validate all sidecars and compute provenance before touching any output.
@@ -815,6 +966,26 @@ def main(argv=None):
     q.add_argument("--trait-name", default=None)
     q.add_argument("--kernel-power", choices=["auto", "1"], default="1",
                    help="relationship kernel: 1 = standard GRM (default); auto = spectral power K^g selected by REML (LRT, 1 df, 0.05), sensitivity analysis")
+    q.add_argument("--variants", default="D",
+                   help="comma list of anchor statistics; D (default, column P) is always computed, others add P_<v> columns: "
+                        "M = D + MODEMAX, L = D with A_joint replaced by LRD, LM = L + MODEMAX, LD = D + DOM1, X = MODEMAX alone, Y = LRD alone")
+    q.add_argument("--kernel", choices=["prep", "A", "AD"], default="prep",
+                   help="null-model kernel: prep = GRM written by `prep` (default); A = additive kernel from the phased haplotypes; "
+                        "AD = additive + dominance (Vitezica 2013), dominance share by REML")
+    q.add_argument("--loco", action="store_true", help="leave-one-chromosome-out kernel (with --kernel A or AD)")
+    q.add_argument("--kernel-thin", type=int, default=1, help="use every k-th marker for --kernel A/AD")
+    q.add_argument("--kernel-maf", type=float, default=0.01, help="minor allele frequency floor for --kernel A/AD markers")
+    g = q.add_argument_group("mode of inheritance of detected loci (LRD; adds no detections)")
+    g.add_argument("--dominance", metavar="ANCHORS_TSV", default=None,
+                   help="anchor table of a finished `ms`/`merge` run with the SAME data and options; its significant "
+                        "anchors (statistic --dominance-stat) are merged into loci and, at each lead anchor, the LRD "
+                        "non-additivity test (DOM1, 1 df), theta and the dominance ratio k = d/a with a bootstrap CI "
+                        "are written to OUT/<trait>.dominance.tsv. The lead p-values are recomputed and checked.")
+    g.add_argument("--dominance-stat", default="M", help="detection statistic that defines the loci (default M; D or any --variants entry)")
+    g.add_argument("--dominance-gap", type=int, default=1000000, help="merge significant anchors closer than this many bp (default 1e6)")
+    g.add_argument("--dominance-boot", type=int, default=500, help="bootstrap replicates for the CI of k (default 500; 0 = none)")
+    g.add_argument("--dominance-fdr", type=float, default=0.05, help="Benjamini-Hochberg level of the non-additivity call (default 0.05)")
+    g.add_argument("--seed", type=int, default=20261128, help="seed of the dominance bootstrap (default 20261128)")
     q.set_defaults(func=cmd_ms)
 
     q = sub.add_parser("merge", help="combine per-chromosome `ms` anchor tables with a genome-wide Bonferroni threshold")

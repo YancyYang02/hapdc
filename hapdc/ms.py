@@ -163,6 +163,12 @@ def ms_scan(sc, anc, which=None, variants=("O", "D"), nadd=True, scales=False, n
     need = {"A_joint", "SACAT", "CELL_F", "NADD_F", "OMNI"}
     if "S" in variants:
         need.add("P1_acat")
+    if "M" in variants or "X" in variants or "LM" in variants:
+        need.add("MODEMAX")
+    if "L" in variants or "LM" in variants or "Y" in variants:
+        need.add("LRD")
+    if "LD" in variants:
+        need.add("DOM1")
     if nadd and nadds:
         need.add("NADD_FS")
     res = sc.run(blocks=ivals, verbose=False, need=need) if ivals else None
@@ -195,6 +201,50 @@ def ms_scan(sc, anc, which=None, variants=("O", "D"), nadd=True, scales=False, n
                 S5[k] = acat(np.clip(np.vstack(parts), 1e-300, 1 - 1e-12), np.ones(len(parts)))
                 SV[k] = True
         unitp["S"] = S5; unitv["S"] = SV
+    if "M" in variants and res is not None:
+        # 0.6.9 variant M: D plus MODEMAX as a fifth equal-weight component
+        M5 = np.ones_like(P["OMNI"]); MV = np.zeros(M5.shape[0], bool)
+        for k in range(M5.shape[0]):
+            parts = [P[q][k] for q in ("A_joint", "CELL_F", "SACAT", "NADD_F", "MODEMAX") if V[q][k]]
+            if parts:
+                # MODEMAX is a capped upper bound and equals 1 for weak signals;
+                # as in wacat, p = 1 enters as 1 - 1/d so it cannot veto the rest
+                Pk = np.vstack(parts)
+                Pk = np.where(Pk >= 1.0 - 1e-12, 1.0 - 1.0 / max(len(parts), 2), Pk)
+                M5[k] = acat(np.clip(Pk, 1e-300, 1.0), np.ones(len(parts)))
+                MV[k] = True
+        unitp["M"] = M5; unitv["M"] = MV
+    for vn, comp in (("L", ("LRD", "CELL_F", "SACAT", "NADD_F")),
+                     ("LD", ("A_joint", "CELL_F", "SACAT", "NADD_F", "DOM1")),
+                     ("LM", ("LRD", "CELL_F", "SACAT", "NADD_F", "MODEMAX"))):
+        # 0.6.9 variants. L: D with A_joint replaced by LRD (haplotype-additive
+        # + latent rank-one dominance, exact F, dfa+1 df). LD: D plus the 1-df
+        # rank-one dominance test DOM1. LM: L plus MODEMAX (p = 1 of the capped
+        # bound entered as 1 - 1/d, as in M). Where LRD is undefined for a unit
+        # (no residual df for the extra column) A_joint is used, as LRD reduces
+        # to it.
+        if vn in variants and res is not None:
+            L5 = np.ones_like(P["OMNI"]); LV = np.zeros(L5.shape[0], bool)
+            for k in range(L5.shape[0]):
+                parts = []
+                for q in comp:
+                    if q == "LRD" and not V["LRD"][k]:
+                        q = "A_joint"
+                    if V[q][k]:
+                        parts.append(P[q][k])
+                if parts:
+                    Pk = np.vstack(parts)
+                    if vn == "LM":
+                        Pk = np.where(Pk >= 1.0 - 1e-12, 1.0 - 1.0 / max(len(parts), 2), Pk)
+                    L5[k] = acat(np.clip(Pk, 1e-300, 1 - 1e-12), np.ones(len(parts)))
+                    LV[k] = True
+            unitp[vn] = L5; unitv[vn] = LV
+    if "Y" in variants and res is not None:
+        # LRD alone at every haplotype scale (diagnostic)
+        unitp["Y"] = P["LRD"]; unitv["Y"] = V["LRD"]
+    if "X" in variants and res is not None:
+        # MODEMAX alone at every haplotype scale (single markers enter as SNP)
+        unitp["X"] = P["MODEMAX"]; unitv["X"] = V["MODEMAX"]
     PMS = {v: np.ones((na, B)) for v in variants}
     best = {v: np.empty(na, dtype=object) for v in variants}
     bunit = {v: np.zeros((na, 2), int) for v in variants}

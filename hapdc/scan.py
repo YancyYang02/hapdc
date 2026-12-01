@@ -22,13 +22,14 @@ import time
 import numpy as np
 import scipy.linalg as _sla
 
+from .modemax import modemax_unit
 from .core import (AnalysisFailed, acat, check_fixed_effects, standardize_covariates, f2p, jitter_blocks, lambda_gc,
-                   ld_blocks, reml_delta, t2p, window_design, windows)
+                   ld_blocks, reml_delta, t2p, window_design, windows, copy_membership, diplotype_products)
 
 __all__ = ["Scan"]
 
 STATS = ("A_joint", "P1_sidak", "P1_acat", "D_acat", "HDCb", "HDCt",
-         "CELL_F", "NADD_F", "NADD_FS", "SACAT", "OMNI")
+         "CELL_F", "NADD_F", "NADD_FS", "SACAT", "OMNI", "MODEMAX", "LRD", "DOM1")
 # Per-unit statistics. The statistic used by `hapdc ms` is D (hapdc.ms):
 # equal-weight ACAT of A_joint (haplotype-additive joint F), CELL_F
 # (diplotype-cell joint F), SACAT (ACAT of single-marker additive tests in the
@@ -270,10 +271,14 @@ class Scan:
         # optional statistics can be skipped: `need` lists the ones the
         # caller reads; the core four (A_joint, SACAT, CELL_F, NADD_F) and OMNI
         # are always computed. Results of computed statistics are unchanged.
-        need = set(STATS) if need is None else set(need)
+        need = (set(STATS) - {"MODEMAX", "LRD", "DOM1"}) if need is None else set(need)
         do_dac = bool(need & {"D_acat", "HDCb", "HDCt"})
         do_p1 = do_dac or bool(need & {"P1_sidak", "P1_acat"})
         do_nfs = "NADD_FS" in need
+        do_mm = "MODEMAX" in need
+        do_lrd = bool(need & {"LRD", "DOM1"})
+        mm_lab = np.empty(len(idx), dtype=object)
+        mm_q = np.zeros(len(idx), int)
         designs = {}
 
         def _prefetch(c0):
@@ -291,12 +296,27 @@ class Scan:
                     cols.append(d_["dos"])
                     if d_["ncell"]:
                         cols.append(d_["C"])
-                    spans.append((wi, j0, d_["nk"], d_["ncell"]))
+                    nz0 = 0
+                    if do_lrd:
+                        # LRD: diplotype indicators of the unit, original scale,
+                        # built per haplotype copy (core.diplotype_products):
+                        # column (a,b), a<b, the a/b heterozygote; (a,a) the a/a
+                        # homozygote. Identical to the dosage products for 0/1
+                        # membership; correct for tied rare copies (0.7.0).
+                        a1_, a2_, _ = copy_membership(self.H[:, s_:e_], self.minf)
+                        if a1_.shape != d_["dos"].shape or not np.allclose(a1_ + a2_, d_["dos"]):
+                            raise RuntimeError("copy membership does not reproduce window_design dosages")
+                        Z, ia, ib = diplotype_products(a1_, a2_)
+                        d_["lrd_ab"] = (ia, ib)
+                        cols.append(Z); nz0 = Z.shape[1]
+                    spans.append((wi, j0, d_["nk"], d_["ncell"], nz0))
             if cols:
                 R = Ut @ np.hstack(cols)
-                for wi, j0, nk0, nc0 in spans:
+                for wi, j0, nk0, nc0, nz0 in spans:
                     designs[wi]["Ud"] = R[:, j0:j0 + nk0]
                     designs[wi]["Uc"] = R[:, j0 + nk0:j0 + nk0 + nc0] if nc0 else np.zeros((n, 0))
+                    if nz0:
+                        designs[wi]["Uz"] = R[:, j0 + nk0 + nc0:j0 + nk0 + nc0 + nz0]
 
         for c, wi in enumerate(idx):
             if c % batch == 0:
@@ -344,6 +364,41 @@ class Scan:
                 F = ((rss0 - rss1) / dfa) / (rss1 / df2)
                 P["A_joint"][c] = np.clip(f2p(F, dfa, df2), 1e-300, 1.0)
                 V["A_joint"][c] = True
+
+            # LRD/DOM1 are defined only when every additive haplotype contrast is
+            # identifiable beyond the fixed effects (dfa == nk - 1); otherwise
+            # they stay invalid and the L/LD/LM variants fall back to A_joint (0.7.0).
+            if do_lrd and dfa == nk - 1 and dfa > 0 and df2 > 1:
+                # --- LRD (0.6.9): latent rank-one dominance. Under one untyped
+                # biallelic causal variant the diplotype dominance deviations are
+                # d_ab = c * alpha_a * alpha_b (alpha: additive haplotype effects).
+                # alpha is the GLS additive fit of this unit; the product term
+                # q_i = alpha_h1 * alpha_h2 (original scale, then rotated and
+                # whitened like every design column) is added as one extra
+                # column. q depends on y only through the fitted additive part,
+                # which is independent of the residuals under the Gaussian LMM,
+                # so the 1-df test (DOM1) and the joint additive + q test (LRD,
+                # dfa+1 df) are exact F tests given delta. q changes by a term in
+                # span(1, dosages) when alpha is shifted, so the arbitrary
+                # parameterisation of the dosages does not matter.
+                Xf = np.column_stack([self.one, Xd])
+                cf = np.linalg.lstsq(Xf, YS, rcond=None)[0][nf:]          # (nk, B)
+                ia, ib = d["lrd_ab"]
+                coef = cf[ia] * cf[ib]                                   # (npair, B)
+                Xq0 = (d["Uz"] @ coef) * self.w[:, None]
+                Xq = Xq0 - Q @ (Q.T @ Xq0)
+                qn = (Xq * Xq).sum(0)
+                okq = qn > 1e-8 * np.maximum((Xq0 * Xq0).sum(0), 1e-300)
+                ssq = np.zeros(B); ssq[okq] = (Xq[:, okq] * RY[:, okq]).sum(0) ** 2 / qn[okq]
+                rssq = np.clip(rss1 - ssq, 1e-300, None)
+                d1 = ssq / (rssq / (df2 - 1))
+                pd1 = np.where(okq, f2p(d1, 1, df2 - 1), 1.0)
+                Fl = ((rss0 - rssq) / (dfa + 1)) / (rssq / (df2 - 1))
+                pl = f2p(Fl, dfa + 1, df2 - 1)
+                pl = np.where(okq, pl, P["A_joint"][c])
+                P["DOM1"][c] = np.clip(pd1, 1e-300, 1.0)
+                P["LRD"][c] = np.clip(pl, 1e-300, 1.0)
+                V["DOM1"][c] = V["LRD"][c] = True
 
             if do_p1:
                 # --- per-haplotype additive marginal, Sidak over the window (P1)
@@ -426,6 +481,16 @@ class Scan:
                         Fs = ((rssa_ - rssb_) / (kall - kadd)) / (rssb_ / (n - kall))
                         P["NADD_FS"][c] = np.clip(f2p(Fs, kall - kadd, n - kall), 1e-300, 1.0)
                         V["NADD_FS"][c] = True
+            if do_mm:
+                # --- MODEMAX (0.6.9): max |t| over the mode-of-inheritance
+                # dictionary, Hunter-bound p-value (hapdc.modemax). Not part of OMNI.
+                pmm, lmm, qmm = modemax_unit(Xd, Uc * self.w[:, None], d, R0, rss0, self._p0,
+                                             n - nf - 1, t2p, self.minc)
+                if pmm is not None:
+                    P["MODEMAX"][c] = pmm
+                    V["MODEMAX"][c] = True
+                    mm_lab[c] = lmm
+                    mm_q[c] = qmm
             if parts:
                 pp = np.clip(np.vstack(parts), 1e-300, 1 - 1e-12)
                 P["OMNI"][c] = acat(pp, np.ones(pp.shape[0]))
@@ -437,7 +502,7 @@ class Scan:
         return dict(w_size=w_size, w_step=w_step, lo=lo, hi=ceil, nwin=len(idx),
                     design="blocks" if blocks is not None else "fixed",
                     starts=[starts[i] for i in idx],
-                    nk=nk_, ncell=nc_, P=P, V=V, B=B, delta=self.delta,
+                    nk=nk_, ncell=nc_, P=P, V=V, B=B, delta=self.delta, mm_label=mm_lab, mm_q=mm_q,
                     elapsed=time.time() - t0, stats=list(STATS))
 
     def calibrate(self, res, stats=None):
