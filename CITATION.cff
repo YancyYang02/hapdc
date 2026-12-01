@@ -1,7 +1,7 @@
 cff-version: 1.2.0
 message: "If you use hapdc, please cite it as below."
 title: hapdc
-version: "0.7.0"
+version: 0.7.0
 license: MIT
 type: software
 authors:
