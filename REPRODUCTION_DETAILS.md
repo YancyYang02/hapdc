@@ -84,11 +84,12 @@ code should not be expected to agree bitwise.
 
 ## Cauchy combination and numeric endpoints
 
-The D unit statistic combines defined A_joint, CELL_F, SACAT and NADD_F with
-equal component weights. Component P values entering that unit combination
-are clipped to [1e-300, 1-1e-12]. SACAT has the same upper clipping for its
-marker components. These are implementation choices that must be explicit in
-a numerical reproduction.
+The M unit statistic combines the defined A_joint, CELL_F, SACAT, NADD_F
+and MODEMAX components with equal weights. If k components are defined,
+component P values at or above 1 - 1e-12 are replaced by 1 - 1/max(k, 2)
+before the weighted Cauchy transform. SACAT handles its own single-marker
+component endpoints. The command-line `P` and `sig_bonf` fields represent M;
+`summary.json` also records `statistic = "M"`.
 
 At the anchor level, each present scale has total weight one, divided equally
 over its testable units. Before combination, unit P >= 1-1e-12 is replaced by

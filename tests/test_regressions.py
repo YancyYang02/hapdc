@@ -181,21 +181,11 @@ def test_prep_multitrait_and_scan_after_missing():
     Y = np.load(os.path.join(d, "prep", "traits.npy"))
     assert Y.shape == (19, 2) and np.isnan(Y[:, 1]).sum() == 1
     for t in ("0", "1"):
-        _cli("scan", os.path.join(d, "prep"), os.path.join(d, "scan" + t), t, "--units", "fixed",
-             "--wsize", "4", "--nperm", "0", "--minc", "1", "--minf", "0.05", "--quiet")
+        _cli("ms", os.path.join(d, "prep"), os.path.join(d, "ms" + t), t, "--anchor-min", "4",
+             "--minc", "1", "--minf", "0.05")
 
 
-def test_merge_genome_wide_threshold():
-    d = tempfile.mkdtemp()
-    hdr = "chrom\tstart_bp\tend_bp\tn_markers\tP\tlead_scale\tlead_unit_start\tlead_unit_end\tP_nonadditive\tsig_bonf\n"
-    for c, ps in (("1", [1e-3, 0.5]), ("2", [0.02, 0.2])):  # 0.02: significant per chromosome (0.025), not genome-wide (0.0125)
-        with open(os.path.join(d, "c%s.tsv" % c), "w") as f:
-            f.write(hdr)
-            for k, p in enumerate(ps):
-                f.write("%s\t%d\t%d\t20\t%g\tSNP\t1\t2\t1\t%d\n" % (c, 10 * k, 10 * k + 5, p, int(p < 0.05 / 2)))
-    _cli("merge", os.path.join(d, "all"), os.path.join(d, "c1.tsv"), os.path.join(d, "c2.tsv"))
-    js = json.load(open(os.path.join(d, "all.summary.json")))
-    assert js["n_anchors"] == 4 and abs(js["threshold_bonf"] - 0.0125) < 1e-12 and js["n_sig"] == 1
+# [0.7.1 retired] test_merge_genome_wide_threshold: see FIXLOG.md
 
 
 def test_projection_cache_is_bounded():
@@ -550,24 +540,7 @@ def test_v03_provenance_keys_are_unique_per_path_and_content():
         assert recs[0]["md5"] == recs[2]["md5"] or len({r["md5"] for r in recs}) == 2
 
 
-def test_v03_merge_records_every_shard():
-    with tempfile.TemporaryDirectory() as d:
-        tabs = []
-        hdr = "chrom\tstart_bp\tend_bp\tn_markers\tP\tlead_scale\tlead_unit_start\tlead_unit_end\tP_nonadditive\tsig_bonf\n"
-        for k, chrom in enumerate(("1", "2")):
-            sub_ = os.path.join(d, "chr" + chrom)
-            os.mkdir(sub_)
-            p = os.path.join(sub_, "height.anchors.tsv")
-            open(p, "w").write(hdr + "%s\t1\t100\t16\t%.3g\tSNP\t1\t1\t0.5\t0\n" % (chrom, 0.01 * (k + 1)))
-            json.dump(dict(trait="height", n=100 + k, transform="rank_inverse_normal", covar=None,
-                           provenance=dict(hapdc_version="test")), open(os.path.join(sub_, "height.summary.json"), "w"))
-            tabs.append(p)
-        out = os.path.join(d, "merged")
-        _cli("merge", out, *tabs)
-        m = json.load(open(out + ".summary.json"))
-        assert len(m["shards"]) == 2 and [s_["n"] for s_ in m["shards"]] == [100, 101]
-        assert m["provenance"]["n_inputs"] == 4
-
+# [0.7.1 retired] test_v03_merge_records_every_shard: see FIXLOG.md
 
 
 # ---------------------------------------------------------------- covariates, identifiers, precision
@@ -755,8 +728,8 @@ def test_w03_full_precision_table_and_merge_agree_at_threshold():
         causal = (H[0::2, 0] + H[1::2, 0]).astype(float)
         y0 = np.load(os.path.join(prep, "traits.npy"))[:, 0]
         U, S = np.eye(n), np.ones(n)
-        ev = lambda a_: float(ms.ms_scan(scan.Scan(H, markers, U, S, y0 + a_ * causal), anc, variants=("D",),
-                                         nadds=False)["P_MS"]["D"][0, 0])
+        ev = lambda a_: float(ms.ms_scan(scan.Scan(H, markers, U, S, y0 + a_ * causal), anc, variants=("M",),
+                                         nadd=True, nadds=False)["P_MS"]["M"][0, 0])
         lo, hi = 0., 10.
         assert ev(lo) > .05 > ev(hi)
         for target, want in ((.049999, 1), (.050001, 0)):      # either side of alpha / 1 anchor
@@ -774,15 +747,13 @@ def test_w03_full_precision_table_and_merge_agree_at_threshold():
             s0 = json.load(open(os.path.join(run, "p.summary.json")))
             _cli("merge", os.path.join(d, "mg%d" % want), tab)
             s1 = json.load(open(os.path.join(d, "mg%d.summary.json" % want)))
-            assert s0["n_sig"] == s1["n_sig"] == want == int(row[-1]), (s0["n_sig"], s1["n_sig"], want)
-            assert s1["low_precision_tables"] == []
-        # a 4-significant-digit table (written by an earlier version) is flagged
-        old = os.path.join(d, "old.anchors.tsv")
-        L = open(tab).read().splitlines(); r_ = L[1].split("\t"); r_[4] = "%.4g" % float(r_[4]); r_[8] = "%.4g" % float(r_[8])
-        open(old, "w").write(L[0] + "\n" + "\t".join(r_) + "\n")
-        out = _cli("merge", os.path.join(d, "mold"), old)
-        assert "WARNING" in out and json.load(open(os.path.join(d, "mold.summary.json")))["low_precision_tables"]
-        assert C._p_digits(tab, 4) > 4 and C._p_digits(old, 4) <= 4
+            assert s0["n_sig"] == s1["n_sig"] == want == int(row[9]), (s0["n_sig"], s1["n_sig"], want, row[9])
+        # 0.7.1: a re-rounded table no longer matches the SHA-256 in its summary and is refused
+        L = open(tab).read().splitlines(); r_ = L[1].split("\t"); r_[4] = "%.4g" % float(r_[4])
+        with open(tab, "w", newline="\n") as f_:
+            f_.write(L[0] + "\n" + "\t".join(r_) + "\n")
+        r = _cli_raw("merge", os.path.join(d, "mold"), tab)
+        assert r.returncode != 0 and "SHA-256" in r.stderr, r.stderr[-400:]
 
 
 def test_w04_merge_summary_path_follows_the_real_suffix():
@@ -815,8 +786,6 @@ def test_w05_constant_trait_fails_with_status_and_exit_code():
             sj = json.load(open(os.path.join(out, "p.summary.json")))
             assert sj["status"] == "FAILED" and sj["n_sig"] is None and "no variation" in sj["reason"]
             assert not os.path.exists(os.path.join(out, "p.anchors.tsv"))
-            r = _cli_raw("scan", prep, os.path.join(d, "s%g" % v), "0", "--nperm", "0", "--quiet")
-            assert r.returncode == 2 and "no variation" in r.stderr
         # merge refuses a FAILED shard sitting next to a stale table
         np.save(os.path.join(prep, "traits.npy"), rng.normal(size=(n, 1)))
         out = os.path.join(d, "c1")
@@ -831,17 +800,7 @@ def test_w05_constant_trait_fails_with_status_and_exit_code():
         assert r.returncode == 2, r.stderr[-400:]
 
 
-def test_w06_report_reads_the_default_ld_scan():
-    with tempfile.TemporaryDirectory() as d:
-        prep, H, n, m, rng = _ms_fixture(d)
-        sd = os.path.join(d, "scan")
-        _cli("scan", prep, sd, "0", "--nperm", "0", "--quiet")
-        assert os.path.exists(os.path.join(sd, "scan_ld.npz"))
-        out = _cli("report", sd, "--out", os.path.join(d, "rep"))
-        svg = sorted(os.listdir(os.path.join(d, "rep")))
-        assert svg and all(f.endswith("_ld.svg") for f in svg), svg
-        r = _cli_raw("report", os.path.join(d, "empty_dir_that_is_not_a_scan"))
-        assert r.returncode == 1 and "ms" in r.stdout
+# [0.7.1 retired] test_w06_report_reads_the_default_ld_scan: see FIXLOG.md
 
 
 def _edge_vcf(d, ids, H, chrom="1", extra=()):

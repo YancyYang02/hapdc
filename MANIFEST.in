@@ -1,4 +1,11 @@
-include LICENSE README.md CHANGELOG.md CITATION.cff REPRODUCTION_DETAILS.md
-recursive-include examples *.py *.sh *.txt *.gz
-recursive-include tests *.py
+include README.md
+include CHANGELOG.md
+include LICENSE
+include CITATION.cff
 include .zenodo.json
+include REPRODUCTION_DETAILS.md
+include MANIFEST.in
+recursive-include tests *.py
+recursive-include examples *.py *.sh *.txt *.vcf.gz
+prune examples/run
+global-exclude *.py[cod] __pycache__ *.bak

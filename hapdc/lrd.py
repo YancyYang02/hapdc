@@ -355,49 +355,105 @@ def mode_resolved(o, stable_):
     return mode_label(lo)
 
 
-def select_loci(path, stat, gap):
-    """Significant anchors of an ``ms``/``merge`` anchor table for one statistic
-    (column sig_bonf for D, sig_bonf_<V> otherwise), merged into loci when they lie
-    within `gap` bp on one chromosome; the lead anchor has the smallest p-value."""
+def summary_path(table):
+    """Summary written next to an anchor table: NAME.anchors.tsv -> NAME.summary.json,
+    NAME.tsv -> NAME.summary.json (the convention of `ms` and `merge`)."""
+    p = str(table)
+    if p.endswith(".anchors.tsv"):
+        return p[:-len(".anchors.tsv")] + ".summary.json"
+    if p.endswith(".tsv"):
+        return p[:-len(".tsv")] + ".summary.json"
+    return p + ".summary.json"
+
+
+REQUIRED_COLS = ("chrom", "start_bp", "end_bp", "P", "sig_bonf", "first_marker", "last_marker", "testable")
+
+
+def select_loci(path, gap):
+    """Significant anchors of a hapdc >= 0.7.1 ``ms``/``merge`` anchor table, merged
+    into loci when they lie within `gap` bp on one chromosome; the lead anchor
+    has the smallest p-value (statistic M, column P).
+
+    Significance is recomputed as P < threshold_bonf of the table's own
+    summary.json; a table whose sig_bonf column disagrees (an edited table) or
+    whose summary is missing, failed or from another statistic is refused
+    (0.7.1, LRD_flag). Returns (loci, summary)."""
     import csv
-    pcol, scol = ("P", "sig_bonf") if stat == "D" else ("P_%s" % stat, "sig_bonf_%s" % stat)
+    import json
+    import os
+    sp = summary_path(path)
+    if not os.path.exists(sp):
+        raise SystemExit("--dominance: %s has no summary %s; pass an anchor table written by "
+                         "`hapdc ms` or `hapdc merge` (0.7.1 or later) together with its summary" % (path, sp))
+    summ = json.load(open(sp))
+    if summ.get("status") != "completed":
+        raise SystemExit("--dominance: %s records status %r, not 'completed'" % (sp, summ.get("status")))
+    if summ.get("statistic") != "M" or "fingerprint" not in summ:
+        raise SystemExit("--dominance: %s was not written by hapdc >= 0.7.1 (statistic M with an analysis "
+                         "fingerprint); re-run `hapdc ms`" % sp)
+    import hashlib
+    want = summ.get("anchors_sha256")
+    with open(path, "rb") as f:
+        got = hashlib.sha256(f.read()).hexdigest()
+    if not want or got != want:
+        raise SystemExit("--dominance: %s is not the table recorded in %s (SHA-256 %s); the table was edited "
+                         "after it was written or the summary belongs to another table"
+                         % (path, sp, "missing" if not want else "differs"))
+    thr = float(summ["threshold_bonf"])
     rows = list(csv.DictReader(open(path), delimiter="\t"))
-    if rows and (pcol not in rows[0] or scol not in rows[0]):
-        raise SystemExit("--dominance: column %s/%s not in %s (scan it with --variants including %s)"
-                         % (pcol, scol, path, stat))
-    sig = [r for r in rows if r[scol] == "1"]
-    sig.sort(key=lambda r: (r["chrom"], int(r["start_bp"])))
+    if rows:
+        miss = [c for c in REQUIRED_COLS if c not in rows[0]]
+        if miss:
+            raise SystemExit("--dominance: columns %s missing from %s" % (",".join(miss), path))
+    bad = [r for r in rows if (float(r["P"]) < thr) != (r["sig_bonf"] == "1")]
+    if bad:
+        r = bad[0]
+        raise SystemExit("--dominance: %d row(s) of %s have sig_bonf inconsistent with P < %.6g (summary "
+                         "threshold), first %s:%s-%s; the table was edited or does not belong to %s"
+                         % (len(bad), path, thr, r["chrom"], r["start_bp"], r["end_bp"], sp))
+    sig = [r for r in rows if float(r["P"]) < thr]
+    sig.sort(key=lambda r: (r["chrom"], int(r["first_marker"])))
     loci = []
     for r in sig:
-        s, e, p = int(r["start_bp"]), int(r["end_bp"]), float(r[pcol])
+        s, e, p = int(r["start_bp"]), int(r["end_bp"]), float(r["P"])
+        f0, f1 = int(r["first_marker"]), int(r["last_marker"])
         L = loci[-1] if loci else None
         if L is not None and L["chrom"] == r["chrom"] and s - L["end"] <= gap:
             L["end"] = max(L["end"], e); L["n_anchors"] += 1
             if p < L["lead_p"]:
-                L.update(lead_start=s, lead_end=e, lead_p=p, lead_PD=float(r["P"]))
+                L.update(lead_start=s, lead_end=e, lead_p=p, lead_first=f0, lead_last=f1)
         else:
             loci.append(dict(chrom=r["chrom"], start=s, end=e, n_anchors=1, lead_start=s, lead_end=e,
-                             lead_p=p, lead_PD=float(r["P"])))
+                             lead_p=p, lead_first=f0, lead_last=f1))
     for i, L in enumerate(loci):
         L["locus"] = "L%03d" % (i + 1)
-    return loci
+    return loci, summ
 
 
-def chrom_records(sc, anc, pos, targets, extra, stat, B, seed):
-    """Evaluate the target loci of one chromosome (called from cli._ms_chrom)."""
+def _logratio(a, b):
+    t = np.finfo(float).tiny
+    return abs(np.log(max(a, t) / max(b, t)))
+
+
+def chrom_records(sc, anc, cols, targets, B, seed, pos):
+    """Evaluate the target loci of one chromosome (called from cli._ms_chrom).
+
+    The lead anchor is identified by its first and last marker index in the
+    prep marker list (`cols` maps chromosome-local to genome-wide indices),
+    which is unique even when markers share a bp position (0.7.1, H18)."""
     y = sc._design_matrix(None, 0)[:, 0]
     out = []
     for L in targets:
         rec = dict(L)
-        hit = [i for i, (a0, e0, _) in enumerate(anc) if pos[a0] == L["lead_start"] and pos[e0 - 1] == L["lead_end"]]
+        hit = [i for i, (a0, e0, _) in enumerate(anc)
+               if int(cols[a0]) == L["lead_first"] and int(cols[e0 - 1]) == L["lead_last"]]
         if len(hit) != 1:
             rec["error"] = "lead anchor not found in this scan (%d matches); were the ms options identical?" % len(hit)
             out.append(rec); continue
         i = hit[0]
-        rr = _M.ms_scan(sc, anc, which=[i], variants=("D",) + tuple(extra), nadd=True, nadds=False)
-        p_re = float(rr["P_MS"][stat][0, 0]); pd_re = float(rr["P_MS"]["D"][0, 0])
-        rec.update(lead_p_recomputed=p_re, lead_PD_recomputed=pd_re,
-                   reproduced=bool(abs(np.log(p_re / L["lead_p"])) < 1e-4 and abs(np.log(pd_re / L["lead_PD"])) < 1e-4))
+        rr = _M.ms_scan(sc, anc, which=[i], variants=("M",), nadd=True, nadds=False)
+        p_re = float(rr["P_MS"]["M"][0, 0])
+        rec.update(lead_p_recomputed=p_re, reproduced=bool(_logratio(p_re, L["lead_p"]) < 1e-4))
         ev = anchor_eval(sc, anc[i], y, B, seed, pos)
         if ev is None:
             rec["error"] = "no haplotype unit with >= 2 classes"
@@ -416,11 +472,43 @@ COLS = ["locus", "chrom", "start", "end", "n_anchors", "lead_start", "lead_end",
         "split_high_classes", "split_high_haplotypes", "class_haplotypes", "class_freq", "split_gap_rel",
         "split_runnerup_classes", "split_boot_agree",
         "anchor_same_unit_as_primary", "anchor_pDOM1", "anchor_k", "anchor_k_lo", "anchor_k_hi",
-        "units_pDOM1_min", "error"]
+        "units_pDOM1_min", "error",
+        # 0.7.4: size and scope of the BH family behind q_DOM1 / nonadditive
+        "k_boot_frac_abs_gt5", "bh_n", "bh_scope"]
+
+# BH family scopes (0.7.4). A run that covers only some chromosomes of the
+# anchor table has a partial family: it writes no q-value, call, stability or
+# mode, and the runs are combined with `hapdc dominance-merge`, which pools the
+# raw pDOM1 of all loci and applies BH once.
+BH_SCOPE_ALL = "all loci of the anchor table"
+BH_SCOPE_PARTIAL = "partial: chromosomes of this run only; combine runs with hapdc dominance-merge"
+# primary-unit fields needed to recompute q, the call, stability and the modes
+RAW_KEYS = ("lrd_testable", "pDOM1", "k", "k_lo", "k_hi", "boot_B", "k_boot_ok", "k_boot_frac_abs_gt5",
+            "split_boot_agree")
+CALL_COLS = ("q_DOM1", "nonadditive", "k_stable", "k_direction", "mode_point_estimate", "mode_resolved",
+             "bh_n", "bh_scope")
 
 
-def finish(records, B, fdr):
-    """BH q-values over the testable loci of the run, the non-additivity call,
+def calls(pr, B, fdr):
+    """BH q over the testable primaries `pr` (list of dicts) and, per locus, the
+    call-dependent fields (CALL_COLS without bh_scope)."""
+    q = bh([o.get("pDOM1", np.nan) if o.get("lrd_testable") else np.nan for o in pr])
+    nbh = int(np.isfinite(q).sum())
+    out = []
+    for o, qq in zip(pr, q):
+        call = bool(np.isfinite(qq) and qq <= fdr)
+        st = stable(o, B) if (o and call) else False
+        out.append(dict(q_DOM1=qq, nonadditive=int(call), k_stable=int(st),
+                        k_direction=k_direction(o) if st else "",
+                        mode_point_estimate=(mode_label(o.get("k", np.nan)) if st else "k not stable") if call else "",
+                        mode_resolved=mode_resolved(o, st) if call else "", bh_n=nbh))
+    return out
+
+
+def finish(records, B, fdr, joint=True):
+    """joint=False (0.7.4): the run covers only part of the anchor table's loci;
+    q, call, stability and modes are left empty (see BH_SCOPE_PARTIAL).
+    Otherwise: BH q-values over the testable loci of the run, the non-additivity call,
     the k direction and the mode labels; returns rows in COLS order.
 
     nonadditive = 1: reproduced locus, lrd_testable = 1, BH q(DOM1) <= fdr.
@@ -428,23 +516,21 @@ def finish(records, B, fdr):
     always to be described as a point-estimate label. mode_resolved: see
     mode_resolved(). Loci that are not testable get no q-value and no call."""
     pr = [r.get("primary", {}) for r in records]
-    q = bh([o.get("pDOM1", np.nan) if o.get("lrd_testable") else np.nan for o in pr])
+    cc = calls(pr, B, fdr)
     keys = ("scale", "unit_start", "unit_end", "nk", "dfa", "nfrac_copies", "lrd_testable", "lrd_reason", "pA",
             "pDOM1", "theta", "astar", "P", "a", "d", "k", "k_lo", "k_hi", "boot_B", "k_boot_ok", "k_plug",
             "k_plug_reason", "k_extrapolated", "n_hom_A", "n_het", "n_hom_B", "split_high_classes",
             "split_high_haplotypes", "class_haplotypes", "class_freq", "split_gap_rel", "split_runnerup_classes",
-            "split_boot_agree")
+            "split_boot_agree", "k_boot_frac_abs_gt5")
     rows = []
-    for r, o, qq in zip(records, pr, q):
+    for r, o, c_ in zip(records, pr, cc):
         an = r.get("anchor", {})
-        call = bool(np.isfinite(qq) and qq <= fdr)
-        st = stable(o, B) if (o and call) else False
         row = dict(r, **{kk: o.get(kk) for kk in keys})
-        row.update(q_DOM1=qq, nonadditive=int(call), k_stable=int(st),
-                   k_direction=k_direction(o) if st else "",
-                   mode_point_estimate=(mode_label(o.get("k", np.nan)) if st else "k not stable") if call else "",
-                   mode_resolved=mode_resolved(o, st) if call else "",
-                   anchor_same_unit_as_primary=an.get("same_unit_as_primary"),
+        if joint:
+            row.update(c_, bh_scope=BH_SCOPE_ALL)
+        else:
+            row.update({k_: "" for k_ in CALL_COLS}, bh_scope=BH_SCOPE_PARTIAL)
+        row.update(anchor_same_unit_as_primary=an.get("same_unit_as_primary"),
                    anchor_pDOM1=an.get("pDOM1"), anchor_k=an.get("k"), anchor_k_lo=an.get("k_lo"),
                    anchor_k_hi=an.get("k_hi"))
         rows.append([row.get(c, "") for c in COLS])

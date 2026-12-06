@@ -1,7 +1,8 @@
 
-"""hapdc.cli -- command line entry points: prep, scan, report, selftest."""
+"""hapdc.cli -- command line entry points: prep, ms, merge, report, selftest."""
 import argparse
 import json
+import math
 import os
 import sys
 from pathlib import Path
@@ -25,7 +26,20 @@ def _sha256(path, bs=1 << 22):
     return h.hexdigest()
 
 
+_MD5_CACHE = {}
+
+
 def _md5(path, bs=1 << 22):
+    import hashlib
+    st = os.stat(path)
+    ck = (os.path.realpath(path), st.st_size, st.st_mtime_ns)
+    if ck in _MD5_CACHE:
+        return _MD5_CACHE[ck]
+    _MD5_CACHE[ck] = _md5_raw(path, bs)
+    return _MD5_CACHE[ck]
+
+
+def _md5_raw(path, bs=1 << 22):
     import hashlib
     h = hashlib.md5()
     with open(path, "rb") as f:
@@ -78,6 +92,10 @@ def _provenance(a, files, roles=None):
 
 # ---------------------------------------------------------------- prep
 def cmd_prep(a):
+    if a.grm_thin < 1:
+        raise SystemExit("--grm-thin must be >= 1 (got %d)" % a.grm_thin)
+    if a.nmax is not None and a.nmax < 1:
+        raise SystemExit("--nmax must be >= 1 (got %d)" % a.nmax)
     _mkout(a.out)
     ids, H, meta, dropped = io.read_vcf(a.vcf, a.nmax,
                                         unphased="skip" if getattr(a, "skip_unphased", False) else "error")
@@ -85,6 +103,9 @@ def cmd_prep(a):
         # VanRaden GRM from every --grm-thin-th marker (MAF > 0.01)
         G = (H[0::2, ::a.grm_thin] + H[1::2, ::a.grm_thin]).astype(np.float32)
         pf = G.mean(0) / 2; ok_ = (pf > 0.01) & (pf < 0.99)
+        if not ok_.any():
+            raise io.InputError("grm=auto: no marker with 0.01 < allele frequency < 0.99 among every "
+                                "--grm-thin %d-th marker" % a.grm_thin)
         Z = (G[:, ok_] - 2 * pf[ok_]) / np.sqrt(2 * pf[ok_] * (1 - pf[ok_]))
         gids, K = list(ids), (Z @ Z.T / Z.shape[1]).astype(float)
         print("GRM computed from %d markers" % Z.shape[1], flush=True)
@@ -105,6 +126,15 @@ def cmd_prep(a):
     K = K[np.ix_(gorder, gorder)]
     n = len(keep_ids)
     S, U = np.linalg.eigh(K)
+    # A relationship matrix with clearly negative eigenvalues is not a
+    # covariance matrix; clipping them would silently analyse a different
+    # matrix (C03). Rounding-level negatives (float32 GCTA files) are tolerated.
+    neg_tol = 1e-4 * max(1.0, float(np.abs(S).max()))
+    if S.min() < -neg_tol:
+        raise io.InputError("GRM %s is not positive semi-definite on the %d matched samples: smallest eigenvalue "
+                            "%.3g (tolerance -%.1g). Rebuild it (e.g. GCTA --make-grm) or use `auto`"
+                            % (a.grm, len(keep_ids), S.min(), neg_tol))
+    grm_min_eig = float(S.min())
     S = np.clip(S, 1e-6, None)
     np.savez(os.path.join(a.out, "eig.npz"), S=S, U=U)
     np.save(os.path.join(a.out, "K_keep.npy"), K.astype(np.float32))
@@ -125,7 +155,7 @@ def cmd_prep(a):
     np.save(os.path.join(a.out, "traits.npy"), Y[ok])
     np.save(os.path.join(a.out, "keep.npy"), np.where(ok)[0])
     json.dump(dict(ids=[keep_ids[i] for i in np.where(ok)[0]], traits=names,
-                   n=int(ok.sum()), m=int(m), dropped=dropped, sample_id_mode=id_mode,
+                   n=int(ok.sum()), m=int(m), dropped=dropped, sample_id_mode=id_mode, grm_min_eigenvalue=grm_min_eig,
                    unphased_policy="skip" if getattr(a, "skip_unphased", False) else "error",
                    vcf=os.path.abspath(a.vcf), grm=os.path.abspath(a.grm)),
               open(os.path.join(a.out, "meta.json"), "w"), indent=1)
@@ -135,86 +165,6 @@ def cmd_prep(a):
 
 
 # ---------------------------------------------------------------- scan
-def cmd_scan(a):
-    out = _mkout(a.out)
-    H = np.load(os.path.join(a.data, "hap.npy"))
-    Y = np.load(os.path.join(a.data, "traits.npy"))
-    K = np.load(os.path.join(a.data, "K_keep.npy"))
-    meta = json.load(open(os.path.join(a.data, "markers.json")))[0]
-    meta = [tuple(x) for x in meta]
-    widths = [int(x) for x in str(a.wsize).split(",")]
-    ti = a.trait
-    # traits.npy holds only the prep samples with at least one trait value
-    # (keep.npy indexes them in hap.npy / K_keep.npy); this trait further drops
-    # its own missing individuals. The GRM is re-decomposed whenever the sample
-    # set differs from the one eig.npz was computed for.
-    kp = os.path.join(a.data, "keep.npy")
-    keep_rows = np.load(kp) if os.path.exists(kp) else np.arange(K.shape[0])
-    y = np.asarray(Y[:, ti], float)
-    ok = np.isfinite(y)
-    rows = keep_rows[ok]
-    if len(rows) < K.shape[0]:
-        m = H.shape[1]
-        H = np.ascontiguousarray(H.reshape(K.shape[0], 2, m)[rows].reshape(-1, m))
-        S, U = np.linalg.eigh(K[np.ix_(rows, rows)].astype(float))
-        S = np.clip(S, 1e-6, None)
-        y = y[ok]
-        print("trait %d: %d of %d samples used" % (ti, len(rows), K.shape[0]), flush=True)
-    else:
-        E = np.load(os.path.join(a.data, "eig.npz"))
-        S, U = E["S"], E["U"]
-    sc = scan.Scan(H, meta, U, S, y, minf=a.minf, minc=a.minc, seed=a.seed)
-    if a.nperm:
-        sc.permute(a.nperm)
-    results = []
-    if a.units == "ld":
-        # Default: LD-defined haplotype blocks (D-prime adjacency rule),
-        # cut at chromosome changes and at gaps larger than --ld-maxspan.
-        pos = np.array([int(x[2]) for x in meta]); chrom = [x[0] for x in meta]
-        bl = core.ld_blocks(H, pos, chrom=chrom, dmin=a.ld_dmin, max_span=a.ld_maxspan, min_mk=2, hap_cover=a.ld_hapcover, minf=a.minf)
-        units = [(int(s_), int(e_)) for s_, e_ in bl["blocks"]]
-        if a.lo is not None or a.hi is not None:
-            units = units[(a.lo or 0):(a.hi if a.hi is not None else len(units))]
-        print("LD blocks: %d (D-prime<%.2f cuts %d, span cuts %d, chrom cuts %d)"
-              % (len(units), a.ld_dmin, bl["n_cut"], bl["n_span_cut"], bl["n_chrom_cut"]), flush=True)
-        r = sc.run(blocks=units, verbose=not a.quiet); r["w_size"] = "ld"
-        results.append(r)
-        np.savez_compressed(os.path.join(out, "scan_ld.npz"),
-                            **{"P_" + k: r["P"][k] for k in r["P"]},
-                            nk=r["nk"], ncell=r["ncell"], starts=np.array(r["starts"]),
-                            ends=np.array([e_ for _, e_ in units]), B=r["B"])
-        print("LD units done: %d units %.0fs" % (r["nwin"], r["elapsed"]), flush=True)
-    else:
-      for ws in widths:
-        r = sc.run(ws, a.wstep, lo=a.lo, hi=a.hi, verbose=not a.quiet)
-        results.append(r)
-        np.savez_compressed(os.path.join(out, "scan_w%d.npz" % ws),
-                            **{"P_" + k: r["P"][k] for k in r["P"]},
-                            nk=r["nk"], ncell=r["ncell"], starts=np.array(r["starts"]),
-                            w_size=ws, w_step=a.wstep, B=r["B"])
-        print("width %d done: %d windows %.0fs" % (ws, r["nwin"], r["elapsed"]), flush=True)
-    if a.nperm:
-        rows = []
-        for r in results:
-            cal = sc.calibrate(r)
-            for k, v in cal.items():
-                rows.append(dict(trait=a.trait_name or str(ti), w_size=r["w_size"], stat=k,
-                                 fpr_null=v["fpr"], thr_scan=v["thr"],
-                                 n_below=v["n_below"], n_perm=v.get("n_perm", 0),
-                                 delta=r["delta"], n=int(sc.n), nwin=int(r["nwin"])))
-        report.write_summary(os.path.join(out, "calibration.csv"), rows)
-        for row in rows:
-            print("  %-9s w=%s fpr_null=%.3f thr=%.4g n_below=%d"
-                  % (row["stat"], row["w_size"], row["fpr_null"], row["thr_scan"], row["n_below"]))
-    report.write_windows_table(os.path.join(out, "windows_%s.csv" % (results[0]["w_size"] if a.units == "ld" else "w%d" % results[0]["w_size"])),
-                               results[0], str(ti))
-    json.dump(dict(trait=ti, units=a.units, ld_dmin=a.ld_dmin, ld_maxspan=a.ld_maxspan, ld_hapcover=a.ld_hapcover, widths=widths, wstep=a.wstep, minf=a.minf, minc=a.minc,
-                   nperm=a.nperm, n=int(sc.n), delta=[r["delta"] for r in results]),
-              open(os.path.join(out, "scan_meta.json"), "w"), indent=1)
-    print("scan done ->", out)
-    return 0
-
-
 # ---------------------------------------------------------------- ms (primary analysis)
 def _read_covar(path, ids, id_mode="auto"):
     """Header line, first column IID (or FID, IID), remaining columns numeric.
@@ -263,6 +213,7 @@ def _ms_chrom(ch):
         except Exception:
             lim = None
     cols = np.where(g["chrom"] == ch)[0]
+    # (cols indexes the genome-wide marker list of prep)
     # read only this chromosome's columns from the memory-mapped haplotypes
     blk = np.asarray(g["Hall"][:, cols[0]:cols[-1] + 1])
     H = np.ascontiguousarray(blk[g["hrow"]][:, cols - cols[0]])
@@ -289,17 +240,59 @@ def _ms_chrom(ch):
     dom = g.get("dom")
     if dom is not None:
         from . import lrd as LR
-        recs = LR.chrom_records(sc, anc, p, dom["loci"].get(ch, []), extra, dom["stat"], dom["B"], a.seed)
+        recs = LR.chrom_records(sc, anc, cols, dom["loci"].get(ch, []), dom["B"], a.seed, pos=p)
         return ch, recs, len(cols), len(anc)
     rows = []
     for lo in range(0, len(anc), a.chunk):
-        r = M.ms_scan(sc, anc, which=range(lo, min(lo + a.chunk, len(anc))), variants=("D",) + extra, nadd=True, nadds=False)
+        r = M.ms_scan(sc, anc, which=range(lo, min(lo + a.chunk, len(anc))), variants=("M",), nadd=True, nadds=False,
+                      components=True)
         for k, i in enumerate(r["which"]):
-            a0, e0, _ = anc[i]; bu = r["best_unit"]["D"][k]
-            rows.append((ch, int(p[a0]), int(p[e0 - 1]), e0 - a0, float(r["P_MS"]["D"][k, 0]),
-                         str(r["best_scale"]["D"][k]), int(p[bu[0]]), int(p[max(bu[1] - 1, 0)]),
-                         float(r["P_NADD"][k, 0])) + tuple(float(r["P_MS"][v][k, 0]) for v in extra))
+            a0, e0, _ = anc[i]; bu = r["best_unit"]["M"][k]
+            bs = str(r["best_scale"]["M"][k])
+            # Row layout (ROW_*): chrom, start_bp, end_bp, n_markers, P (statistic
+            # M), lead_scale, lead_unit_start, lead_unit_end, P_nonadditive,
+            # first_marker, last_marker (0-based indices into the prep marker
+            # list: the anchor identity, unique even when markers share a bp
+            # position), testable (0 = no unit of the anchor could be tested),
+            # then (0.7.2) lead_component and the component-only anchor
+            # p-values P_SNP, P_A_joint, P_CELL_F, P_SACAT, P_NADD_F, P_MODEMAX
+            # (descriptive; see ms.ms_scan(components=True)).
+            rows.append((ch, int(p[a0]), int(p[e0 - 1]), e0 - a0, _pfloor(float(r["P_MS"]["M"][k, 0])),
+                         bs, int(p[bu[0]]), int(p[max(bu[1] - 1, 0)]),
+                         _pfloor(float(r["P_NADD"][k, 0])), int(cols[a0]), int(cols[e0 - 1]), int(bs != "none"),
+                         str(r["lead_component"][k]))
+                        + tuple(_pfloor(float(r["P_COMP"][q][k])) for q in M.COMP_LABELS))
     return ch, rows, len(cols), len(anc)
+
+
+def _sha256_file(path, bs=1 << 22):
+    import hashlib
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for b in iter(lambda: f.read(bs), b""):
+            h.update(b)
+    return h.hexdigest()
+
+
+def _check_table_hash(path, summ, sp, who):
+    """0.7.1: an anchor table must be byte-identical to the one its summary was
+    written with (anchors_sha256); an edited, re-rounded or swapped table is
+    refused instead of being merged or used to define loci."""
+    want = summ.get("anchors_sha256")
+    if not want:
+        raise SystemExit("%s: %s has no anchors_sha256; it was not written by hapdc >= 0.7.1, re-run `hapdc ms`"
+                         % (who, sp))
+    got = _sha256_file(path)
+    if got != want:
+        raise SystemExit("%s: %s is not the table recorded in %s (SHA-256 differs); the table was edited "
+                         "after it was written, or the summary belongs to another table" % (who, path, sp))
+
+
+def _pfloor(x):
+    """p-values are written >= the smallest positive double (never exactly 0),
+    so every reader can take logarithms and ratios (0.7.1, H18)."""
+    t = float(np.finfo(float).tiny)
+    return t if (np.isfinite(x) and 0.0 <= x < t) else x
 
 
 def _chrom_key(c):
@@ -311,16 +304,19 @@ def _select_chroms(present, wanted):
     """Chromosomes of the data named by --chrom; "1" and "chr1" name the same one.
     A name that matches nothing is an error (an empty scan is never silent)."""
     present = [str(c) for c in present]
-    if wanted is None:
-        return present
-    w = [x.strip() for x in str(wanted).split(",") if x.strip()]
     keys = {}
     for c in present:
         keys.setdefault(_chrom_key(c), []).append(c)
     amb = [k for k, v in keys.items() if len(v) > 1]
     if amb:
-        raise SystemExit("chromosome names %s differ only by a 'chr' prefix in the data"
+        # checked for every scan, not only with --chrom (0.7.1, C05): "1" and
+        # "chr1" in one data set would be two chromosomes for the scan but one
+        # for merge and --dominance
+        raise SystemExit("chromosome names %s differ only by a 'chr' prefix in the data; rename them consistently"
                          % [keys[k] for k in amb])
+    if wanted is None:
+        return present
+    w = [x.strip() for x in str(wanted).split(",") if x.strip()]
     miss = [x for x in w if _chrom_key(x) not in keys]
     if miss:
         raise SystemExit("--chrom %s: not in the data (chromosomes: %s)" % (",".join(miss), ",".join(present)))
@@ -328,9 +324,10 @@ def _select_chroms(present, wanted):
     return [c for c in present if c in sel]
 
 
-def _check_trait(y, q, name):
+def _check_trait(y, q, name, X=None):
     """Refuse a trait that cannot be analysed: no variation, too few samples for
-    the fixed effects, or non-finite values (core.AnalysisFailed)."""
+    the fixed effects, non-finite values, or (with the fixed-effect design X) a
+    phenotype that the fixed effects explain completely (core.AnalysisFailed)."""
     y = np.asarray(y, float)
     if len(y) == 0:
         raise core.AnalysisFailed("trait %s: no samples with a phenotype" % name)
@@ -342,6 +339,17 @@ def _check_trait(y, q, name):
     if len(y) - q < 2:
         raise core.AnalysisFailed("trait %s: no residual degrees of freedom (n=%d, %d fixed effects)"
                                   % (name, len(y), q))
+    if X is not None:
+        # 0.7.1 (H16): a phenotype that is (numerically) a linear function of
+        # the covariates leaves only rounding noise after the fixed effects;
+        # the unit tests then compare rounding errors and are not interpretable.
+        X = np.asarray(X, float).reshape(len(y), -1)
+        beta = np.linalg.lstsq(X, y, rcond=None)[0]
+        rss = float(((y - X @ beta) ** 2).sum()); tss = float(((y - y.mean()) ** 2).sum())
+        if tss <= 0 or rss <= 1e-8 * tss:
+            raise core.AnalysisFailed("trait %s: the covariates explain the phenotype completely (residual "
+                                      "sum of squares %.3g of total %.3g); nothing is left to associate"
+                                      % (name, rss, tss))
 
 
 EXIT_FAILED = 2
@@ -366,16 +374,66 @@ def cmd_ms(a):
         return EXIT_FAILED
 
 
-_EXTRA_VARIANTS = ("M", "L", "LM", "LD", "X", "Y")
+STATISTIC = "M"
+ALPHA = 0.05
+ANCHOR_COLS = ("chrom", "start_bp", "end_bp", "n_markers", "P", "lead_scale", "lead_unit_start", "lead_unit_end",
+               "P_nonadditive", "sig_bonf", "first_marker", "last_marker", "testable",
+               # 0.7.2: which test carries the anchor (descriptive, never thresholded)
+               "lead_component", "P_SNP", "P_A_joint", "P_CELL_F", "P_SACAT", "P_NADD_F", "P_MODEMAX")
 
 
 def _parse_variants(txt):
-    """--variants: D is always computed (column P); others add P_<v> columns."""
-    v = [x.strip() for x in str(txt or "D").split(",") if x.strip()]
-    bad = [x for x in v if x != "D" and x not in _EXTRA_VARIANTS]
+    """hapdc 0.7.1 computes one anchor statistic, M (column P). The earlier
+    statistic D and the research variants L, LM, LD, X and Y are no longer
+    available: M was the more powerful statistic on the benchmark, and a
+    second user-visible statistic invites choosing the statistic after seeing
+    the results."""
+    v = [x.strip() for x in str(txt or STATISTIC).split(",") if x.strip()]
+    bad = [x for x in v if x != STATISTIC]
     if bad:
-        raise SystemExit("--variants: unknown %s (choose from D,%s)" % (",".join(bad), ",".join(_EXTRA_VARIANTS)))
-    return tuple(dict.fromkeys(x for x in v if x != "D"))
+        raise SystemExit("--variants %s: hapdc %s computes only the anchor statistic M (column P); D and the "
+                         "research variants L, LM, LD, X, Y were removed in 0.7.1" % (",".join(bad), _version()))
+    return ()
+
+
+def _version():
+    from . import __version__
+    return __version__
+
+
+PREP_FILES = ("meta.json", "markers.json", "hap.npy", "traits.npy", "K_keep.npy", "keep.npy")
+# options that change anchor definitions or p-values; --chrom, --n-tests,
+# --jobs, --threads, --chunk and the --dominance-* options do not
+FP_OPTIONS = ("transform", "anchor_min", "ld_dmin", "ld_maxspan", "ld_hapcover", "minf", "minc",
+              "covar_rank", "kernel", "loco", "kernel_thin", "kernel_maf", "kernel_power")
+
+
+def _fingerprint(a, idx, y, cnames):
+    """Identity of one `ms` analysis (0.7.1, L06/F6): prep files, the analysed
+    phenotype values, covariates and every option that changes anchors or
+    p-values. Two anchor tables can be merged, and an anchor table can feed
+    --dominance, only when their fingerprints are identical."""
+    import hashlib
+    h = hashlib.sha256()
+    h.update(np.ascontiguousarray(idx, np.int64).tobytes())
+    h.update(np.ascontiguousarray(np.asarray(y, float)[idx], np.float64).tobytes())
+    fp = dict(hapdc_version=_version(), statistic=STATISTIC,
+              prep_md5={f: _md5(os.path.join(a.data, f)) for f in PREP_FILES},
+              trait_values_sha256=h.hexdigest(), covar_md5=(_md5(a.covar) if a.covar else None),
+              covariates_used=list(cnames), options={k: getattr(a, k, None) for k in FP_OPTIONS})
+    return json.loads(json.dumps(fp))
+
+
+def _fp_diff(f1, f2):
+    """Keys (dotted) on which two fingerprints differ."""
+    out = []
+    for k in sorted(set(f1) | set(f2)):
+        v1, v2 = f1.get(k), f2.get(k)
+        if isinstance(v1, dict) and isinstance(v2, dict):
+            out += ["%s.%s" % (k, s) for s in _fp_diff(v1, v2)]
+        elif v1 != v2:
+            out.append(k)
+    return out
 
 
 def _build_kernels(a, Hall, hrow, chrom, idx, C, y):
@@ -393,9 +451,22 @@ def _build_kernels(a, Hall, hrow, chrom, idx, C, y):
         H = np.ascontiguousarray(blk[hrow][:, cols - cols[0]])
         a_, m_, d_, dd_ = KR._contrib(H, cols, thin, maf)
         A += a_; m += m_; D += d_; dden += dd_
+    if m < 1:
+        raise io.InputError("--kernel %s: no marker passes --kernel-thin %d and --kernel-maf %g" % (kind, thin, maf))
     KA, KD = KR.from_sums(A, m, D, dden)
     rho, lrt = 0.0, 0.0
     if kind == "AD":
+        # 0.7.1 (H17): the dominance share is identifiable only when the
+        # dominance kernel differs from the additive one; with very few markers
+        # (or one) the two coincide and any rho fits equally well.
+        iu = np.triu_indices(n, 1)
+        ka, kd = KA[iu], KD[iu]
+        r_ = (np.corrcoef(ka, kd)[0, 1] if ka.std() > 0 and kd.std() > 0 else 1.0)
+        if not np.isfinite(r_) or abs(r_) > 0.999:
+            raise io.InputError("--kernel AD: the dominance kernel is indistinguishable from the additive kernel "
+                                "(off-diagonal correlation %.4f on %d markers); the dominance share cannot be "
+                                "estimated. Use --kernel A, more markers (smaller --kernel-thin) or the prep GRM"
+                                % (r_, m))
         yy = y[idx].astype(float)
         if a.transform == "int" and len(np.unique(yy)) > 2:
             from scipy.stats import rankdata, norm
@@ -412,7 +483,7 @@ def _build_kernels(a, Hall, hrow, chrom, idx, C, y):
 
 
 def _cmd_ms(a):
-    """Multi-scale anchor scan with unit statistic D; Bonferroni over anchors."""
+    """Multi-scale anchor scan with anchor statistic M; Bonferroni over anchors."""
     from . import ms as M
     import time
     out = _mkout(a.out)
@@ -459,16 +530,24 @@ def _cmd_ms(a):
     hrow = np.sort(np.concatenate([2 * keep_rows[idx], 2 * keep_rows[idx] + 1]))
     chrom = np.array([str(x[0]) for x in markers]); pos = np.array([int(x[2]) for x in markers])
     chroms = _select_chroms(list(dict.fromkeys(chrom.tolist())), a.chrom)
-    extra = _parse_variants(getattr(a, "variants", "D"))
+    extra = _parse_variants(getattr(a, "variants", STATISTIC))
+    if a.n_tests is not None and a.n_tests < 1:
+        raise SystemExit("--n-tests must be a positive integer (got %d)" % a.n_tests)
+    for nm_, v_ in (("--chunk", a.chunk), ("--anchor-min", a.anchor_min), ("--minc", a.minc), ("--kernel-thin", a.kernel_thin)):
+        if v_ < 1:
+            raise SystemExit("%s must be >= 1 (got %d)" % (nm_, v_))
+    if not 0 < a.minf < 0.5:
+        raise SystemExit("--minf must lie in (0, 0.5) (got %g)" % a.minf)
     dom = None
     if getattr(a, "dominance", None):
+        if not 0.0 < float(a.dominance_fdr) < 1.0:
+            raise SystemExit("--dominance-fdr %g: the Benjamini-Hochberg level must lie strictly between 0 "
+                             "and 1" % a.dominance_fdr)
         from . import lrd as LR
         st = a.dominance_stat
-        if st != "D" and st not in _EXTRA_VARIANTS:
-            raise SystemExit("--dominance-stat: unknown %s" % st)
-        if st != "D" and st not in extra:
-            extra = extra + (st,)
-        loci = LR.select_loci(a.dominance, st, a.dominance_gap)
+        if st != STATISTIC:
+            raise SystemExit("--dominance-stat %s: loci are defined by the anchor statistic M only (0.7.1)" % st)
+        loci, dom_summ = LR.select_loci(a.dominance, a.dominance_gap)
         byc = {}
         for L in loci:
             byc.setdefault(L["chrom"], []).append(L)
@@ -476,14 +555,21 @@ def _cmd_ms(a):
         chroms = [c for c in chroms if _chrom_key(c) in keyset]
         byc = {c: byc[next(k for k in byc if _chrom_key(k) == _chrom_key(c))] for c in chroms}
         n_run = sum(len(v) for v in byc.values())
-        dom = dict(loci=byc, stat=st, B=int(a.dominance_boot), n=n_run, n_table=len(loci),
+        dom = dict(loci=byc, stat=st, B=int(a.dominance_boot), n=n_run, n_table=len(loci), summary=dom_summ,
                    chroms=[str(c) for c in chroms],
                    chroms_skipped=sorted({str(L["chrom"]) for L in loci} - {str(L["chrom"]) for v in byc.values() for L in v}))
         print("dominance mode: %d loci significant for %s in %s (merge gap %d bp); %d on the %d "
               "chromosome(s) of this run" % (len(loci), st, a.dominance, a.dominance_gap, n_run, len(chroms)), flush=True)
     kern = None
     kinfo = dict(kernel="prep", loco=False)
-    if getattr(a, "kernel", "prep") != "prep" or getattr(a, "loco", False):
+    if getattr(a, "loco", False) and getattr(a, "kernel", "prep") == "prep":
+        # 0.7.1 (H11/A4): --loco used to switch the prep GRM silently to the
+        # haplotype kernel A; the kernel is now always the one requested
+        raise SystemExit("--loco needs --kernel A or --kernel AD (the prep GRM cannot be split by chromosome)")
+    if getattr(a, "loco", False) and getattr(a, "kernel_power", "1") == "auto":
+        raise SystemExit("--kernel-power auto cannot be combined with --loco (the per-chromosome kernels are "
+                         "not raised to the selected power)")
+    if getattr(a, "kernel", "prep") != "prep":
         kern = _build_kernels(a, Hall, hrow, chrom, idx, C, y)
         kinfo = dict(kernel=kern["kind"], loco=kern["loco"], rho=kern["rho"], rho_lrt=kern["rho_lrt"],
                      thin=kern["thin"], maf=kern["maf"], n_markers_kernel=int(kern["m"]))
@@ -509,9 +595,18 @@ def _cmd_ms(a):
     # the selected K^g is used (sensitivity analysis; it can absorb
     # population-differentiated loci into the random effect).
     q_fix = 1 + (0 if C is None else C.shape[1])
-    _check_trait(yt, q_fix, tname)
     Xk = (np.ones(len(idx)) if C is None else
           np.column_stack([np.ones(len(idx)), core.standardize_covariates(C[idx])[0]]))
+    # residual check on the original scale and on the analysed scale (H16)
+    _check_trait(y[idx], q_fix, tname, X=Xk)
+    _check_trait(yt, q_fix, tname, X=Xk)
+    fp = _fingerprint(a, idx, y, cnames)
+    if dom is not None:
+        dif = _fp_diff(fp, dom["summary"]["fingerprint"])
+        if dif:
+            raise SystemExit("--dominance: %s was produced by a different analysis (differs in: %s); "
+                             "the anchor table must come from the same data, phenotype, covariates and options"
+                             % (a.dominance, ", ".join(dif)))
     kp_sel, kp_lrt, _tab = core.kernel_power(U.T @ yt, S, U.T @ Xk)
     if not np.isfinite(kp_lrt):
         raise core.AnalysisFailed("kernel diagnostic is not finite")
@@ -549,39 +644,63 @@ def _cmd_ms(a):
     if dom is not None:
         return _write_dominance(a, out, tname, rows, dom)
     NA = len(rows)
+    if NA == 0:
+        raise core.AnalysisFailed("no anchors on the scanned chromosome(s) (anchor-min %d)" % a.anchor_min)
     nonfin = [r_ for r_ in rows if not np.isfinite(r_[4])]
     if nonfin:
         raise core.AnalysisFailed("%d of %d anchor p-values are not finite (first: %s:%d-%d)"
                                   % (len(nonfin), NA, nonfin[0][0], nonfin[0][1], nonfin[0][2]))
+    n_untestable = sum(1 for r_ in rows if not r_[11])
+    if n_untestable == NA:
+        # 0.7.1 (H15): a scan in which no anchor has a testable haplotype unit
+        # is not a negative result
+        raise core.AnalysisFailed("none of the %d anchors has a testable unit: no marker or haplotype unit "
+                                  "varies after the fixed effects with >= 2 classes passing --minf %g and "
+                                  "--minc %d" % (NA, a.minf, a.minc))
+    if a.n_tests is not None and a.n_tests < NA:
+        raise SystemExit("--n-tests %d is smaller than the %d anchors scanned in this run; it must be the "
+                         "genome-wide anchor count" % (a.n_tests, NA))
     n_tests = int(a.n_tests) if a.n_tests else NA
     if a.chrom is not None and not a.n_tests:
         print("WARNING: --chrom scans a subset; the Bonferroni threshold below uses only its %d anchors. "
               "For a genome-wide threshold pass --n-tests <genome-wide anchor count>, or combine the "
               "per-chromosome tables with `hapdc merge`." % NA, flush=True)
-    thr = 0.05 / n_tests
-    _lam = float(core.lambda_gc(np.array([r_[4] for r_ in rows])))
+    thr = ALPHA / n_tests
+    _lam = float(core.lambda_gc(np.array([r_[4] for r_ in rows if r_[11]])))
     lam_ref = None
     if a.lambda_ref:
         lam_ref = tuple(float(x) for x in a.lambda_ref.split(","))
         if len(lam_ref) != 2 or not lam_ref[0] < lam_ref[1]:
             raise SystemExit("--lambda-ref expects LO,HI with LO < HI")
-    print("lambda_gc of anchor p-values = %.3f. Under the null this is below 1 by an amount that depends "
+    print("lambda_gc of testable anchor p-values = %.3f. Under the null this is below 1 by an amount that depends "
           "on the panel, marker density, anchor count and transform; it is descriptive, not a calibration "
           "test (use a permutation threshold to check calibration)." % _lam, flush=True)
     if lam_ref is not None:
         print("lambda_gc %.3f is %s the user-supplied reference range %.3f-%.3f"
               % (_lam, "inside" if lam_ref[0] <= _lam <= lam_ref[1] else "OUTSIDE", lam_ref[0], lam_ref[1]),
               flush=True)
+    if n_untestable:
+        print("%d of %d anchors have no testable unit (P = 1, lead_scale none, testable 0); they are kept "
+              "in the Bonferroni family" % (n_untestable, NA), flush=True)
     path = os.path.join(out, "%s.anchors.tsv" % tname)
-    with open(path, "w") as f:
-        f.write("chrom\tstart_bp\tend_bp\tn_markers\tP\tlead_scale\tlead_unit_start\tlead_unit_end\tP_nonadditive\tsig_bonf"
-                + "".join("\tP_%s\tsig_bonf_%s" % (v, v) for v in extra) + "\n")
+    n_sig = int(sum(r_[4] < thr for r_ in rows))
+    tmp = path + ".tmp"
+    with open(tmp, "w", newline="\n") as f:
+        f.write("\t".join(ANCHOR_COLS) + "\n")
         for rw in rows:
             # 17 significant digits: the table round-trips to the in-memory
             # double, so `merge` and any reader reach the same decisions.
-            f.write("%s\t%d\t%d\t%d\t%.17g\t%s\t%d\t%d\t%.17g\t%d" % (rw[:9] + (int(rw[4] < thr),))
-                    + "".join("\t%.17g\t%d" % (pv, int(pv < thr)) for pv in rw[9:]) + "\n")
-    json.dump(dict(trait=tname, status="completed", n=int(len(idx)), n_anchors=NA, n_tests_bonf=n_tests, chrom=a.chrom, threshold_bonf=thr, n_sig=int(sum(r_[4] < thr for r_ in rows)),
+            f.write("%s\t%d\t%d\t%d\t%.17g\t%s\t%d\t%d\t%.17g\t%d\t%d\t%d\t%d\t%s" % (rw[:9] + (int(rw[4] < thr),) + rw[9:13])
+                    + "".join("\t%.17g" % x for x in rw[13:]) + "\n")
+    os.replace(tmp, path)
+    sjs = os.path.join(out, "%s.summary.json" % tname)
+    json.dump(dict(trait=tname, status="completed", statistic=STATISTIC, hapdc_version=_version(),
+                   anchors_sha256=_sha256_file(path),
+                   n=int(len(idx)), n_anchors=NA, n_anchors_untestable=n_untestable,
+                   n_tests_bonf=n_tests, alpha=ALPHA, chrom=a.chrom, chromosomes=[str(c) for c in chroms],
+                   threshold_bonf=thr, n_sig=n_sig,
+                   lead_component_sig={c_: int(sum(1 for r_ in rows if r_[4] < thr and r_[12] == c_))
+                                       for c_ in ("SNP",) + M.COMPONENTS},
                    lambda_gc=_lam, lambda_ref=(list(lam_ref) if lam_ref is not None else None),
                    anchor_min=a.anchor_min,
                    kernel_power=kp_g, kernel_power_lrt=kp_lrt, kernel_power_best=float(max(_tab, key=lambda t: t[1])[0]),
@@ -591,15 +710,13 @@ def _cmd_ms(a):
                    covar_rank_policy=a.covar_rank, transform=("int" if (a.transform == "int" and len(np.unique(y[idx])) > 2) else "none"),
                    kernel_power_option=a.kernel_power, n_tests_source=("--n-tests" if a.n_tests else "anchors scanned"),
                    elapsed_s=round(time.time() - t0, 1),
-                   **({} if not extra else dict(variants_extra=list(extra),
-                                                n_sig_extra={v: int(sum(r_[9 + j] < thr for r_ in rows)) for j, v in enumerate(extra)})),
-                   **({} if kern is None else dict(null_kernel=kinfo)),
-                   provenance=_provenance(a, [os.path.join(a.data, f) for f in
-                                              ("meta.json", "markers.json", "hap.npy", "traits.npy", "K_keep.npy", "keep.npy")]
+                   null_kernel=kinfo, fingerprint=fp,
+                   provenance=_provenance(a, [os.path.join(a.data, f) for f in PREP_FILES]
                                           + ([a.covar] if a.covar else []),
-                                          roles=["prep"] * 6 + (["covar"] if a.covar else []))),
-              open(os.path.join(out, "%s.summary.json" % tname), "w"), indent=1)
-    print("ms done: %d anchors, threshold %.3g, %d significant -> %s" % (NA, thr, sum(r_[4] < thr for r_ in rows), path))
+                                          roles=["prep"] * len(PREP_FILES) + (["covar"] if a.covar else []))),
+              open(sjs + ".tmp", "w"), indent=1)
+    os.replace(sjs + ".tmp", sjs)
+    print("ms done: %d anchors, threshold %.3g, %d significant -> %s" % (NA, thr, n_sig, path))
     return 0
 
 
@@ -609,7 +726,11 @@ def _write_dominance(a, out, tname, recs, dom):
     recs = sorted(recs, key=lambda r: (_chrom_key(r["chrom"]), r["lead_start"]))
     bad = [r for r in recs if not r.get("reproduced", False)]
     good = [r for r in recs if r.get("reproduced", False)]
-    rows = LR.finish(good, dom["B"], a.dominance_fdr) + LR.diagnostic_rows(bad)
+    # 0.7.4: q_DOM1 and the non-additivity call are BH over a family of loci;
+    # a run that covers only some chromosomes of the anchor table has a partial
+    # family and writes no calls (combine the runs with `hapdc dominance-merge`)
+    joint = int(dom["n"]) == int(dom.get("n_table", dom["n"]))
+    rows = LR.finish(good, dom["B"], a.dominance_fdr, joint=joint) + LR.diagnostic_rows(bad)
     n_done = len(recs)
     if n_done != dom["n"]:
         raise SystemExit("dominance: %d targets on the chromosomes of this run but %d records" % (dom["n"], n_done))
@@ -617,8 +738,11 @@ def _write_dominance(a, out, tname, recs, dom):
     with open(path, "w") as f:
         f.write("\t".join(LR.COLS) + "\n")
         for rw in rows:
-            f.write("\t".join(("%.6g" % v) if isinstance(v, float) else ("" if v is None else str(v)) for v in rw) + "\n")
+            f.write("\t".join(_fmt_cell(v, _c in EXACT_CELLS) if isinstance(v, float) else ("" if v is None else str(v))
+                              for _c, v in zip(LR.COLS, rw)) + "\n")
     ci = LR.COLS.index
+    raw = [dict(locus=_jnum(r.get("locus")), chrom=str(r.get("chrom")), lead_start=_jnum(r.get("lead_start")),
+                **{k_: _jnum(r.get("primary", {}).get(k_)) for k_ in LR.RAW_KEYS}) for r in good]
     nadd = sum(1 for rw in rows[:len(good)] if rw[ci("nonadditive")] == 1)
     modes, modes_pe = {}, {}
     for rw in rows[:len(good)]:
@@ -630,8 +754,15 @@ def _write_dominance(a, out, tname, recs, dom):
                    n_loci_in_table=dom.get("n_table", dom["n"]), n_loci=dom["n"],
                    chromosomes_run=dom.get("chroms"), chromosomes_not_run=dom.get("chroms_skipped", []),
                    n_reproduced=len(good), n_not_reproduced=len(bad),
-                   bootstrap=dom["B"], seed=a.seed, fdr=a.dominance_fdr, n_nonadditive=nadd, modes_resolved=modes, modes_point_estimate=modes_pe,
-                   lrd_version="0.7.0", split_agree_min=LR.SPLIT_AGREE_MIN, minc_plug=LR.MINC_PLUG,
+                   bootstrap=dom["B"], seed=a.seed, fdr=a.dominance_fdr,
+                   bh_scope=LR.BH_SCOPE_ALL if joint else LR.BH_SCOPE_PARTIAL,
+                   bh_n=(rows[0][ci("bh_n")] if (joint and good) else None),
+                   n_nonadditive=nadd if joint else None, modes_resolved=modes, modes_point_estimate=modes_pe,
+                   anchors_table_sha256=(dom.get("summary") or {}).get("anchors_sha256"),
+                   dominance_tsv_sha256=_sha256_file(path), raw_primary=raw, n_bad_loci=len(bad),
+                   bad_loci=[dict(locus=_jnum(r.get("locus")), chrom=str(r.get("chrom")), lead_start=_jnum(r.get("lead_start")))
+                             for r in bad],
+                   lrd_version=_version(), split_agree_min=LR.SPLIT_AGREE_MIN, minc_plug=LR.MINC_PLUG,
                    mode_rule=LR.MODE_TABLE,
                    note="Characterises loci detected by the detection statistic; adds no detections. "
                         "Loci whose lead p-values were not reproduced (different data or options) are listed "
@@ -640,8 +771,13 @@ def _write_dominance(a, out, tname, recs, dom):
                         "counts all loci of the anchor table.",
                    provenance=_provenance(a, [os.path.join(a.data, "meta.json"), a.dominance], roles=["prep", "anchors"])),
               open(os.path.join(out, "%s.dominance.json" % tname), "w"), indent=1)
-    print("dominance done: %d loci (%d reproduced), %d non-additive at BH %.2g -> %s"
-          % (dom["n"], len(good), nadd, a.dominance_fdr, path), flush=True)
+    if joint:
+        print("dominance done: %d loci (%d reproduced), %d non-additive at BH %.2g -> %s"
+              % (dom["n"], len(good), nadd, a.dominance_fdr, path), flush=True)
+    else:
+        print("dominance done: %d of the %d loci of the anchor table (%d reproduced) -> %s; no BH calls written "
+              "(partial family): combine all runs with `hapdc dominance-merge`"
+              % (dom["n"], dom.get("n_table"), len(good), path), flush=True)
     return 0 if not bad else EXIT_FAILED
 
 
@@ -678,82 +814,420 @@ def _p_digits(path, ip):
     return best
 
 
-def cmd_merge(a):
-    """Combine per-chromosome `ms` anchor tables of one trait; genome-wide Bonferroni."""
-    hdr, rows = None, []
-    for p in a.tables:
-        with open(p) as f:
+# n_tests_source values that denote a genome-wide family fixed by the user
+# (ms --n-tests, merge --n-tests, or a merge that inherited one); a later merge
+# keeps such a family instead of recounting rows (0.7.3 / 0.7.4)
+_FIXED_FAMILY_SOURCES = ("--n-tests", "shards (ms --n-tests)", "inputs (fixed family)")
+
+
+# Cells that must round-trip exactly, in two groups. (i) Every cell a rule reads
+# back: `dominance-merge` re-derives the stability and mode labels from LR.stable /
+# k_direction / mode_label / mode_resolved, so k, its endpoints, k_boot_frac_abs_gt5
+# and split_boot_agree are compared against rule edges. (ii) The non-additivity
+# decision itself: `nonadditive` is `q_DOM1 < --dominance-fdr`, and `%.6g` printed
+# q = 0.05000002 as `0.05` beside `nonadditive = 0`, a row that reads as a
+# contradiction and that no reader can re-derive q from. pDOM1 is written exactly
+# with q so the printed pair still reconstructs the call. Every other column keeps
+# the short form: the merge only compares it numerically, within 1e-5 relative.
+EXACT_CELLS = ("k", "k_lo", "k_hi", "k_boot_frac_abs_gt5", "split_boot_agree",
+               "pDOM1", "q_DOM1")
+
+
+def _fmt_cell(v, exact=True):
+    """Cell text for a float.
+
+    `exact=True` guarantees the text reads back as the same number: `%.6g` keeps
+    the tables narrow, but it rounds, and a value that sits just past a rule edge
+    (`k_boot_frac_abs_gt5` = 0.20000005 against `<= 0.2`, a k_lo/k_hi endpoint
+    against MODE_EDGES, `split_boot_agree` against SPLIT_AGREE_MIN) then prints on
+    the other side of that edge, and `dominance-merge` refuses the run's own shard.
+    `repr` is the shortest text that round-trips, so fall back to it only when
+    `%.6g` does not, and keep the short form everywhere it is faithful.
+    """
+    if not exact:
+        return "%.6g" % v
+    s = "%.6g" % v
+    try:
+        if float(s) == v:
+            return s
+    except ValueError:
+        pass
+    return repr(float(v))
+
+
+def _jnum(v):
+    """JSON-safe scalar at full precision (NaN/inf -> None, numpy -> python)."""
+    if v is None:
+        return None
+    try:
+        import numpy as _np
+        if isinstance(v, (_np.integer,)):
+            return int(v)
+        if isinstance(v, (_np.floating, float)):
+            v = float(v)
+            return v if math.isfinite(v) else None
+        if isinstance(v, (_np.bool_, bool)):
+            return bool(v)
+    except Exception:
+        pass
+    return v
+
+
+_DM_MISSING = ("", "nan", "-nan", "inf", "-inf", "none", "null")
+
+
+def _dm_num(v):
+    """0.7.6: value of a dominance-table cell or sidecar entry as float, None if missing
+    (the scan writes NaN/inf as 'nan'/'inf' in the table and as null in the JSON)."""
+    if v is None:
+        return None
+    if isinstance(v, str):
+        t = v.strip().lower()
+        if t in _DM_MISSING:
+            return None
+        if t in ("true", "false"):
+            return 1.0 if t == "true" else 0.0
+        v = float(t)
+    v = float(v)
+    return v if math.isfinite(v) else None
+
+
+def _dm_same(cell, raw, rel=1e-5):
+    """True when a table cell (printed %.6g) and its sidecar value agree: both missing,
+    or equal within the table's printed precision."""
+    try:
+        a_, b_ = _dm_num(cell), _dm_num(raw)
+    except (TypeError, ValueError):
+        return False
+    if a_ is None or b_ is None:
+        return a_ is None and b_ is None
+    return abs(a_ - b_) <= rel * max(abs(b_), 1e-300)
+
+
+def _dm_row_obj(rw, ci, LR):
+    """Raw-key dict rebuilt from the row's printed cells (missing -> NaN)."""
+    o = {}
+    for k_ in LR.RAW_KEYS:
+        x = _dm_num(rw[ci(k_)])
+        o[k_] = (0 if x is None else int(x)) if k_ == "lrd_testable" else (float("nan") if x is None else x)
+    return o
+
+
+def cmd_dominance_merge(a):
+    """0.7.4: combine `ms --dominance` runs over disjoint chromosome sets of ONE
+    anchor table into one table whose q_DOM1 / non-additivity calls are BH over
+    all loci of the anchor table (raw pDOM1 pooled at full precision from the
+    runs' JSON sidecars). Refuses runs of different anchor tables, bootstrap,
+    seed, merge gap or FDR level, overlapping chromosomes, edited run tables and
+    an incomplete set of loci.
+
+    0.7.5: each reproduced row is also checked against its sidecar's
+    full-precision P and testability flag, because BH ranks the sidecar values
+    while every other column comes from the table -- an edited sidecar used to
+    yield a row whose P, q and non-additivity call contradict each other. Output
+    paths that coincide with an input table or sidecar are refused (overwriting a
+    shard destroyed the statistics the merge needs), and the FDR level read back
+    from the runs must lie in (0, 1)."""
+    from . import lrd as LR
+    import numpy as _np
+    runs = []
+    for t in a.tables:
+        jp = t[:-len(".dominance.tsv")] + ".dominance.json" if t.endswith(".dominance.tsv") else None
+        if not jp or not os.path.exists(jp):
+            raise SystemExit("dominance-merge: %s needs its .dominance.json next to it" % t)
+        js = json.load(open(jp))
+        if "raw_primary" not in js or "dominance_tsv_sha256" not in js:
+            raise SystemExit("dominance-merge: %s was not written by hapdc >= 0.7.4; re-run `hapdc ms --dominance`" % jp)
+        if _sha256_file(t) != js["dominance_tsv_sha256"]:
+            raise SystemExit("dominance-merge: %s is not the table recorded in %s (SHA-256 differs)" % (t, jp))
+        with open(t) as f:
             h = f.readline().rstrip("\n").split("\t")
-            if hdr is None:
-                hdr = h
-            elif h != hdr:
-                raise SystemExit("header of %s differs from %s" % (p, a.tables[0]))
-            rows += [ln.rstrip("\n").split("\t") for ln in f if ln.strip()]
-    key = [(r[0], int(r[1]), int(r[2])) for r in rows]
-    if len(set(key)) < len(key):
-        raise SystemExit("the same anchor appears in more than one table; pass each chromosome once")
-    ip, isg = hdr.index("P"), hdr.index("sig_bonf")
-    P = np.array([float(r[ip]) for r in rows])
-    if not np.isfinite(P).all():
-        raise SystemExit("non-finite P in the input tables; a FAILED trait has no anchor table")
-    if not len(P):
-        raise SystemExit("no anchors in the input tables")
-    if ((P < 0) | (P > 1)).any():
-        raise SystemExit("P in the input tables must lie in [0, 1]")
-    # tables holding P at 4 significant digits: a p-value next
-    # to the threshold may then fall on the other side of it
-    low_prec = [p for p in a.tables if _p_digits(p, ip) <= 4]
-    thr = a.alpha / len(rows)
-    for r, pv in zip(rows, P):
-        r[isg] = str(int(pv < thr))
-    # every extra statistic carries its own flag (sig_bonf_<V> from P_<V>); all of
-    # them are refreshed against the merged threshold (0.7.0.dev0 refreshed only D)
-    n_sig_extra = {}
-    for j, h in enumerate(hdr):
-        if h.startswith("sig_bonf_") and ("P_" + h[len("sig_bonf_"):]) in hdr:
-            v = h[len("sig_bonf_"):]; jp = hdr.index("P_" + v)
-            Pv = np.array([float(r[jp]) for r in rows])
-            if not np.isfinite(Pv).all() or ((Pv < 0) | (Pv > 1)).any():
-                raise SystemExit("P_%s in the input tables must be finite and lie in [0, 1]" % v)
-            for r, pv in zip(rows, Pv):
-                r[j] = str(int(pv < thr))
-            n_sig_extra[v] = int((Pv < thr).sum())
-    out, sum_path = _merge_paths(a.out)
-    src = {os.path.realpath(os.path.abspath(p)) for p in a.tables}
-    if {os.path.realpath(os.path.abspath(out)), os.path.realpath(os.path.abspath(sum_path))} & src:
-        raise SystemExit("merge output %s would overwrite one of its input tables" % out)
-    lam = float(core.lambda_gc(P))
-    # per-shard record: the shard's own summary.json (trait, n, transform,
-    # software version, key options), when it sits next to the table
-    shards, sfiles, sroles = [], [], []
-    keys = ("trait", "n", "n_anchors", "transform", "covar", "covariates_used", "covariates_dropped",
-            "anchor_min", "ld_dmin", "ld_maxspan", "ld_hapcover", "minf", "minc", "kernel_power", "chrom")
+            if h != list(LR.COLS):
+                raise SystemExit("dominance-merge: header of %s is not the hapdc %s dominance header" % (t, _version()))
+            rr = [ln.rstrip("\n").split("\t") for ln in f if ln.strip()]
+        runs.append(dict(t=t, jp=jp, js=js, rows=rr))
+    keyf = ("anchors_table_sha256", "statistic", "merge_gap_bp", "bootstrap", "seed", "fdr", "n_loci_in_table",
+            "split_agree_min", "minc_plug", "mode_rule")
+    for k_ in keyf:
+        vals = {json.dumps(r_["js"].get(k_), sort_keys=True) for r_ in runs}
+        if len(vals) > 1:
+            raise SystemExit("dominance-merge: the runs differ in %s (%s); only runs of one anchor table and one "
+                             "set of LRD options can be combined" % (k_, ", ".join(sorted(vals))))
+    if not runs[0]["js"].get("anchors_table_sha256"):
+        raise SystemExit("dominance-merge: the runs do not record the anchor table's SHA-256")
+    seen = {}
+    for r_ in runs:
+        for c_ in r_["js"].get("chromosomes_run") or []:
+            if c_ in seen:
+                raise SystemExit("dominance-merge: chromosome %s is in both %s and %s" % (c_, seen[c_], r_["t"]))
+            seen[c_] = r_["t"]
+    n_tab = int(runs[0]["js"]["n_loci_in_table"])
+    n_all = sum(int(r_["js"]["n_loci"]) for r_ in runs)
+    if n_all != n_tab:
+        raise SystemExit("dominance-merge: the runs cover %d of the %d loci of the anchor table; a joint BH needs "
+                         "all of them (missing chromosomes?)" % (n_all, n_tab))
+    B = int(runs[0]["js"]["bootstrap"]); fdr = float(runs[0]["js"]["fdr"])
+    for r_ in runs:
+        _lvl = float(r_["js"]["fdr"])
+        if not 0.0 < _lvl < 1.0:
+            raise SystemExit("dominance-merge: %s records BH level %g; a level must lie in (0, 1)"
+                             % (os.path.basename(r_["jp"]), _lvl))
+    ci = LR.COLS.index
+    good, bad = [], []
+    for r_ in runs:
+        raws = {(str(x["chrom"]), str(x["locus"]), str(x["lead_start"])): x for x in r_["js"]["raw_primary"]}
+        for rw in r_["rows"]:
+            key = (rw[ci("chrom")], rw[ci("locus")], rw[ci("lead_start")])
+            rep = rw[ci("reproduced")] in ("True", "1", "true")
+            if rep and key in raws:
+                _x = raws.pop(key)
+                # 0.7.6: every sidecar field that decides the call, stability and mode
+                # (LR.RAW_KEYS) must match the row it is written into. 0.7.5 checked
+                # only pDOM1 and lrd_testable, so an edited k_lo/k_hi/bootstrap field
+                # gave a mode label contradicting the interval printed in the row; and
+                # it compared a missing P as '' although the scan writes NaN as 'nan'
+                # in the table and null in the JSON, refusing the software's own
+                # untestable loci.
+                _bad = [k_ for k_ in LR.RAW_KEYS if not _dm_same(rw[ci(k_)], _x.get(k_))]
+                if _bad:
+                    raise SystemExit("dominance-merge: %s locus %s:%s disagrees with %s in %s (%s); the calls "
+                                     "would use one value while the row reports another"
+                                     % (r_["t"], key[0], key[1], os.path.basename(r_["jp"]), ",".join(_bad),
+                                        "; ".join("table %r JSON %r" % (rw[ci(k_)], _x.get(k_)) for k_ in _bad)))
+                good.append((rw, _x))
+            elif rep:
+                raise SystemExit("dominance-merge: %s marks locus %s:%s reproduced but its JSON holds no raw P for "
+                                 "it" % (r_["t"], key[0], key[1]))
+            else:
+                bad.append(rw)
+        if raws:
+            raise SystemExit("dominance-merge: %s lists %d reproduced loci in its JSON that are missing from the "
+                             "table" % (r_["t"], len(raws)))
+    good.sort(key=lambda g: (_chrom_key(g[0][ci("chrom")]), int(float(g[0][ci("lead_start")]))))
+    def _o(x):
+        return {k_: (_np.nan if (x.get(k_) is None and k_ != "lrd_testable") else x.get(k_)) for k_ in LR.RAW_KEYS}
+    cc = LR.calls([_o(x) for _, x in good], B, fdr)
+    # 0.7.6: the stability and mode labels must follow from the values the row prints.
+    # Full-precision sidecar values can only differ from the printed ones within
+    # %.6g, which matters only at a category edge; such a locus is refused rather
+    # than labelled against its own interval.
+    for (rw, _), c_ in zip(good, cc):
+        if not c_["nonadditive"]:
+            continue
+        o_ = _dm_row_obj(rw, ci, LR)
+        st_ = LR.stable(o_, B)
+        lab = dict(k_stable=int(st_), k_direction=LR.k_direction(o_) if st_ else "",
+                   mode_point_estimate=LR.mode_label(o_["k"]) if st_ else "k not stable",
+                   mode_resolved=LR.mode_resolved(o_, st_))
+        dif = [k_ for k_, v_ in lab.items() if v_ != c_[k_]]
+        if dif:
+            raise SystemExit("dominance-merge: locus %s:%s: %s from the sidecar (%s) differ from the values printed "
+                             "in its row (%s); the row's k = %s, interval [%s, %s]"
+                             % (rw[ci("chrom")], rw[ci("locus")], ",".join(dif),
+                                ", ".join(str(c_[k_]) for k_ in dif), ", ".join(str(lab[k_]) for k_ in dif),
+                                rw[ci("k")], rw[ci("k_lo")], rw[ci("k_hi")]))
+    out_rows = []
+    for (rw, _), c_ in zip(good, cc):
+        rw = list(rw)
+        for k_, v in dict(c_, bh_scope=LR.BH_SCOPE_ALL).items():
+            rw[ci(k_)] = _fmt_cell(v, k_ in EXACT_CELLS) if isinstance(v, float) else ("" if v is None else str(v))
+        out_rows.append(rw)
+    out_rows += bad
+    tab = a.out if a.out.endswith(".dominance.tsv") else a.out + ".dominance.tsv"
+    # 0.7.5: writing over an input shard destroys the full-precision statistics the
+    # merge needs and leaves that shard unusable as an input, so refuse it outright.
+    _outs = {os.path.realpath(os.path.abspath(tab)),
+             os.path.realpath(os.path.abspath(tab[:-len(".dominance.tsv")] + ".dominance.json"))}
+    for r_ in runs:
+        for f_ in (r_["t"], r_["jp"]):
+            if os.path.realpath(os.path.abspath(f_)) in _outs:
+                raise SystemExit("dominance-merge: output %s is one of the inputs; choose another --out"
+                                 % os.path.basename(tab))
+    d_ = os.path.dirname(os.path.abspath(tab)); os.makedirs(d_, exist_ok=True)
+    with open(tab, "w") as f:
+        f.write("\t".join(LR.COLS) + "\n")
+        for rw in out_rows:
+            f.write("\t".join(rw) + "\n")
+    nadd = sum(c_["nonadditive"] for c_ in cc)
+    modes = {}
+    for c_ in cc:
+        if c_["mode_resolved"]:
+            modes[c_["mode_resolved"]] = modes.get(c_["mode_resolved"], 0) + 1
+    js0 = runs[0]["js"]
+    json.dump(dict(hapdc_version=_version(), command="dominance-merge", trait=js0.get("trait"),
+                   anchors_table=js0.get("anchors_table"), anchors_table_sha256=js0["anchors_table_sha256"],
+                   statistic=js0.get("statistic"), merge_gap_bp=js0.get("merge_gap_bp"), bootstrap=B,
+                   seed=js0.get("seed"), fdr=fdr, n_loci_in_table=n_tab, n_loci=n_all, n_reproduced=len(good),
+                   n_not_reproduced=len(bad), bh_scope=LR.BH_SCOPE_ALL, bh_n=(cc[0]["bh_n"] if cc else 0),
+                   n_nonadditive=int(nadd), modes_resolved=modes, chromosomes_run=sorted(seen, key=_chrom_key),
+                   dominance_tsv_sha256=_sha256_file(tab),
+                   runs=[dict(table=os.path.realpath(os.path.abspath(r_["t"])),
+                              sha256=r_["js"]["dominance_tsv_sha256"], chromosomes=r_["js"].get("chromosomes_run"),
+                              n_loci=r_["js"]["n_loci"]) for r_ in runs]),
+              open(tab[:-len(".dominance.tsv")] + ".dominance.json", "w"), indent=1)
+    print("dominance-merge done: %d loci from %d runs, joint BH over %d testable loci, %d non-additive at BH %.2g -> %s"
+          % (n_all, len(runs), cc[0]["bh_n"] if cc else 0, nadd, fdr, tab), flush=True)
+    return 0 if not bad else EXIT_FAILED
+
+
+def cmd_merge(a):
+    """Combine per-chromosome `ms` anchor tables of one analysis; genome-wide Bonferroni.
+
+    0.7.1: every table needs its summary.json (status completed, statistic M);
+    the analysis fingerprints of all shards must be identical (same prep data,
+    phenotype values, covariates and options; F6), anchors are identified by
+    their prep marker indices (H18), --alpha must lie in (0, 1) and --n-tests,
+    when given, must be at least the number of merged anchors (F2).
+
+    0.7.5: the family-wise level is inherited like the family size. A merge over
+    ms shards or over an earlier merge takes the level those inputs record, so a
+    chained merge keeps the threshold it was given instead of resetting it to the
+    CLI default (which loosened it and could flip an anchor to significant). An
+    explicit --alpha overrides the inherited level and says so; inputs recording
+    different levels are refused unless one is supplied."""
+    if a.alpha is not None and not 0.0 < a.alpha < 1.0:
+        raise SystemExit("--alpha must lie strictly between 0 and 1 (got %g)" % a.alpha)
+    if a.n_tests is not None and a.n_tests < 1:
+        raise SystemExit("--n-tests must be a positive integer (got %d)" % a.n_tests)
+    from . import ms as M
+    hdr, rows = None, []
+    shards, sfiles, sroles, fps = [], [], [], []
     for p in a.tables:
         sj = _merge_paths(p)[1]          # same naming rule as merge output: a.anchors.tsv, a.tsv, a.b.tsv, a
-        rec = dict(table=os.path.realpath(os.path.abspath(p)), table_md5=_md5(p))
-        if sj and os.path.exists(sj):
-            m_ = json.load(open(sj))
-            if m_.get("status") == "FAILED":
-                raise SystemExit("%s records a FAILED trait (%s); not merged" % (sj, m_.get("reason")))
-            rec.update({k: m_.get(k) for k in keys})
-            rec["hapdc_version"] = (m_.get("provenance") or {}).get("hapdc_version")
-            rec["summary"] = os.path.realpath(os.path.abspath(sj))
-            sfiles.append(sj); sroles.append("shard_summary")
-        shards.append(rec)
-    traits = sorted({str(r["trait"]) for r in shards if r.get("trait") is not None})
-    if len(traits) > 1:
-        print("WARNING: merging tables of different traits: %s" % traits, flush=True)
-    js = dict(tables=[os.path.realpath(os.path.abspath(p)) for p in a.tables], n_anchors=len(rows),
-              threshold_bonf=thr, n_sig=int((P < thr).sum()), n_sig_extra=n_sig_extra, lambda_gc=lam, alpha=a.alpha, shards=shards,
-              low_precision_tables=[os.path.realpath(os.path.abspath(p)) for p in low_prec],
-              provenance=_provenance(a, list(a.tables) + sfiles, roles=["table"] * len(a.tables) + sroles))
-    # Validate all sidecars and compute provenance before touching any output.
-    # Include sidecars in collision checks: out may otherwise overwrite a
-    # differently named input's summary.
+        if not os.path.exists(sj):
+            raise SystemExit("%s has no summary %s; merge needs the summary of every table" % (p, sj))
+        m_ = json.load(open(sj))
+        if m_.get("status") != "completed":
+            raise SystemExit("%s records status %r (%s); not merged" % (sj, m_.get("status"), m_.get("reason")))
+        if m_.get("statistic") != STATISTIC or "fingerprint" not in m_:
+            raise SystemExit("%s was not written by hapdc >= 0.7.1 (statistic M with an analysis fingerprint); "
+                             "re-run `hapdc ms` on this chromosome" % sj)
+        _check_table_hash(p, m_, sj, "merge")
+        with open(p) as f:
+            h = f.readline().rstrip("\n").split("\t")
+            if h != list(ANCHOR_COLS):
+                raise SystemExit("header of %s is not the hapdc %s anchor-table header" % (p, _version()))
+            rr = [ln.rstrip("\n").split("\t") for ln in f if ln.strip()]
+        hdr = h
+        if len(rr) != int(m_.get("n_anchors", -1)):
+            raise SystemExit("%s has %d anchors but its summary records %s" % (p, len(rr), m_.get("n_anchors")))
+        rows += rr
+        fps.append(m_["fingerprint"])
+        shards.append(dict(table=os.path.realpath(os.path.abspath(p)), table_md5=_md5(p),
+                           summary=os.path.realpath(os.path.abspath(sj)), trait=m_.get("trait"),
+                           chromosomes=m_.get("chromosomes"), n_anchors=len(rr),
+                            n_tests_bonf=m_.get("n_tests_bonf"), n_tests_source=m_.get("n_tests_source"),
+                            alpha=m_.get("alpha"), is_merge=bool(m_.get("shards"))))
+        sfiles.append(sj); sroles.append("shard_summary")
+    for j, f_ in enumerate(fps[1:], 1):
+        dif = _fp_diff(fps[0], f_)
+        if dif:
+            raise SystemExit("%s and %s come from different analyses (differ in: %s); only shards of one "
+                             "analysis (same data, phenotype, covariates and options) can be merged"
+                             % (a.tables[0], a.tables[j], ", ".join(dif)))
+    ic = {h: j for j, h in enumerate(hdr)}
+    key = [(int(r[ic["first_marker"]]), int(r[ic["last_marker"]])) for r in rows]
+    if len(set(key)) < len(key):
+        raise SystemExit("the same anchor appears in more than one table; pass each chromosome once")
+    chroms_seen = list(dict.fromkeys(r[0] for r in rows))
+    if a.expect_chroms:
+        want = {_chrom_key(x.strip()) for x in a.expect_chroms.split(",") if x.strip()}
+        got = {_chrom_key(c) for c in chroms_seen}
+        if want != got:
+            raise SystemExit("--expect-chroms: missing %s, unexpected %s"
+                             % (sorted(want - got) or "none", sorted(got - want) or "none"))
+    ip, isg, it = ic["P"], ic["sig_bonf"], ic["testable"]
+    P = np.array([float(r[ip]) for r in rows])
+    if not len(P):
+        raise SystemExit("no anchors in the input tables")
+    if not np.isfinite(P).all() or ((P <= 0) | (P > 1)).any():
+        raise SystemExit("P in the input tables must be finite and lie in (0, 1]")
+    # 0.7.3: a shard scanned with `ms --n-tests N` carries a genome-wide family
+    # size; merge inherits it instead of silently shrinking the family to the
+    # merged anchor count (which would loosen the threshold). Shards must agree,
+    # and an explicit merge --n-tests must not contradict them.
+    # 0.7.4: the same holds for an input that is itself a merge output whose
+    # family was fixed (merge --n-tests, or inherited from ms --n-tests shards):
+    # a second merge must not shrink it to the rows of the merged table. Any
+    # input that records a family larger than its own rows is a fixed family.
+    for s_ in shards:
+        if (s_["n_tests_source"] in ("anchors scanned", "anchors merged") and s_["n_tests_bonf"] is not None
+                and int(s_["n_tests_bonf"]) != int(s_["n_anchors"])):
+            raise SystemExit("%s records n_tests_source %r but n_tests_bonf %s for %d anchors; the summary is "
+                             "inconsistent (edited?)" % (s_["summary"], s_["n_tests_source"], s_["n_tests_bonf"],
+                                                         s_["n_anchors"]))
+    def _is_fixed(s_):
+        return (s_["n_tests_source"] in _FIXED_FAMILY_SOURCES
+                or (s_["n_tests_bonf"] is not None and int(s_["n_tests_bonf"]) > int(s_["n_anchors"])))
+    fixed = [s_ for s_ in shards if _is_fixed(s_)]
+    inherited = None
+    if fixed:
+        if len(fixed) != len(shards):
+            raise SystemExit("some inputs carry a fixed genome-wide Bonferroni family (ms/merge --n-tests) and some "
+                             "do not (%s); re-run the shards with one genome-wide --n-tests" % ", ".join(
+                                 "%s:%s n=%s" % (os.path.basename(s_["table"]), s_["n_tests_source"], s_["n_tests_bonf"])
+                                 for s_ in shards))
+        vals = sorted({int(s_["n_tests_bonf"]) for s_ in fixed})
+        if len(vals) > 1:
+            raise SystemExit("inputs record different genome-wide --n-tests values %s; they belong to different "
+                             "Bonferroni families" % vals)
+        inherited = vals[0]
+        if a.n_tests is not None and int(a.n_tests) != inherited:
+            raise SystemExit("--n-tests %d contradicts the genome-wide count %d recorded by the inputs "
+                             "(ms/merge --n-tests)" % (a.n_tests, inherited))
+    if a.n_tests is not None:
+        n_tests, nt_src = int(a.n_tests), "--n-tests"
+    elif inherited is not None:
+        n_tests = inherited
+        nt_src = ("shards (ms --n-tests)" if all(s_["n_tests_source"] == "--n-tests" and
+                                                   int(s_["n_tests_bonf"]) > 0 for s_ in shards)
+                  and not any(s_.get("is_merge") for s_ in shards) else "inputs (fixed family)")
+    else:
+        n_tests, nt_src = len(rows), "anchors merged"
+    # 0.7.5: the family-wise level defines the threshold as much as the family size
+    # does, so a merge over ms or already-merged inputs inherits their alpha instead
+    # of overwriting it with the CLI default (a second merge used to reset a 0.001
+    # level to 0.05 and loosen the threshold 50-fold). An explicit --alpha must agree.
+    alphas = sorted({float(s_["alpha"]) for s_ in shards if s_.get("alpha") is not None})
+    inherited_alpha = alphas[0] if alphas else None
+    if len(alphas) > 1 and a.alpha is None:
+        raise SystemExit("inputs record different family-wise levels (%s); they cannot share one Bonferroni "
+                         "threshold -- pass --alpha to merge them at one level" % alphas)
+    if a.alpha is not None:
+        alpha = float(a.alpha)
+        if inherited_alpha is not None and abs(alpha - inherited_alpha) > 1e-12:
+            print("note: --alpha %g overrides the family-wise level %g recorded by the inputs; the merged "
+                  "table is written at %g" % (alpha, inherited_alpha, alpha), flush=True)
+    else:
+        alpha = inherited_alpha if inherited_alpha is not None else ALPHA
+    if not 0.0 < alpha < 1.0:
+        raise SystemExit("the family-wise level must lie strictly between 0 and 1 (got %g)" % alpha)
+    if n_tests < len(rows):
+        raise SystemExit("--n-tests %d is smaller than the %d merged anchors" % (n_tests, len(rows)))
+    thr = alpha / n_tests
+    for r, pv in zip(rows, P):
+        r[isg] = str(int(pv < thr))
+    out, sum_path = _merge_paths(a.out)
+    src = {os.path.realpath(os.path.abspath(p)) for p in a.tables}
     src.update(os.path.realpath(os.path.abspath(p)) for p in sfiles)
     if {os.path.realpath(os.path.abspath(out)), os.path.realpath(os.path.abspath(sum_path))} & src:
         raise SystemExit("merge output would overwrite an input table or summary")
+    testable = np.array([r[it] == "1" for r in rows])
+    lam = float(core.lambda_gc(P[testable])) if testable.any() else float("nan")
+    traits = sorted({str(s["trait"]) for s in shards})
+    js = dict(trait=(traits[0] if len(traits) == 1 else traits), status="completed", statistic=STATISTIC,
+              hapdc_version=_version(), tables=[s["table"] for s in shards], chromosomes=chroms_seen,
+              n_anchors=len(rows), n_anchors_untestable=int((~testable).sum()), n_tests_bonf=n_tests,
+              n_tests_source=nt_src,
+              alpha=alpha, threshold_bonf=thr, n_sig=int((P < thr).sum()),
+              lead_component_sig={c_: int(sum(1 for r_, pv in zip(rows, P) if pv < thr and r_[ic["lead_component"]] == c_))
+                                  for c_ in ("SNP",) + M.COMPONENTS},
+              lambda_gc=lam,
+              fingerprint=fps[0], shards=shards,
+              provenance=_provenance(a, list(a.tables) + sfiles, roles=["table"] * len(a.tables) + sroles))
     table_text = "\t".join(hdr) + "\n" + "".join("\t".join(r) + "\n" for r in rows)
+    import hashlib
+    js["anchors_sha256"] = hashlib.sha256(table_text.encode("utf-8")).hexdigest()
     summary_text = json.dumps(js, indent=1)
     # Complete both writes in the output directories before replacing either
     # destination. Invalid inputs leave existing results byte-for-byte intact.
@@ -769,10 +1243,6 @@ def cmd_merge(a):
             staged.append(f.name)
     os.replace(staged[0], out)
     os.replace(staged[1], sum_path)
-    if low_prec:
-        print("WARNING: %d table(s) hold P at <= 4 significant digits ; "
-              "anchors next to the threshold may differ from the full-precision decision: %s"
-              % (len(low_prec), ", ".join(low_prec)), flush=True)
     print("merge done: %d anchors, threshold %.3g, %d significant, lambda_gc %.3f -> %s"
           % (len(rows), thr, js["n_sig"], lam, out))
     return 0
@@ -780,44 +1250,78 @@ def cmd_merge(a):
 
 # ---------------------------------------------------------------- report
 def cmd_report(a):
+    """Manhattan and QQ SVGs of `ms`/`merge` anchor tables (statistic M). The
+    Bonferroni line is the threshold recorded in each table's summary.json,
+    not a count of the plotted p-values (0.7.1, F10)."""
+    from . import lrd as LR
     out = _mkout(a.out)
-    metas = []
-    for d in a.scans:
-        mp = os.path.join(d, "scan_meta.json")
-        if not os.path.exists(mp):
-            continue
-        sm = json.load(open(mp))
-        for f in sorted(os.listdir(d)):
-            # fixed-width windows (scan_w<width>.npz) and LD units (scan_ld.npz, the default)
-            if (f.startswith("scan_w") or f == "scan_ld.npz") and f.endswith(".npz"):
-                z = np.load(os.path.join(d, f))
-                metas.append((d, f, z, sm))
-    if not metas:
-        print("nothing to report: no scan_meta.json with scan_ld.npz or scan_w*.npz in %s "
-              "(`report` reads `hapdc scan` output; `hapdc ms` writes its own anchor table and summary)"
-              % ", ".join(a.scans))
-        return 1
-    for d, f, z, sm in metas:
-        tag = "ld" if f == "scan_ld.npz" else "w%d" % int(z["w_size"])
-        for k in ("A_joint", "P1_sidak", "D_acat", "HDCb"):
-            key = "P_" + k
-            if key not in z:
-                continue
-            p = z[key][:, 0]
-            report.write_manhattan_svg(os.path.join(out, "manhattan_%s_%s.svg" % (k, tag)),
-                                       p, z["starts"], None, label=k)
-            report.write_qq_svg(os.path.join(out, "qq_%s_%s.svg" % (k, tag)),
-                                p[z["nk"] >= 2], label=k)
-    print("report done ->", out)
+    done = 0
+    jobs = []
+    for t in a.tables:
+        sp = LR.summary_path(t)
+        if not os.path.exists(sp):
+            raise SystemExit("report: %s has no summary %s (report reads `hapdc ms` / `hapdc merge` output)" % (t, sp))
+        sm = json.load(open(sp))
+        if sm.get("status") != "completed" or sm.get("statistic") != STATISTIC:
+            raise SystemExit("report: %s is not a completed hapdc >= 0.7.1 anchor table (status %r, statistic %r)"
+                             % (t, sm.get("status"), sm.get("statistic")))
+        # 0.7.4: the table must be the one its summary was written with
+        # (SHA-256), and its rows must agree with the summary, so a figure
+        # always traces to a verified result table
+        _check_table_hash(t, sm, sp, "report")
+        with open(t) as f:
+            h = f.readline().rstrip("\n").split("\t")
+            if h != list(ANCHOR_COLS):
+                raise SystemExit("report: header of %s is not the hapdc %s anchor-table header" % (t, _version()))
+            rr = [ln.rstrip("\n").split("\t") for ln in f if ln.strip()]
+        if len(rr) != int(sm.get("n_anchors", -1)):
+            raise SystemExit("report: %s has %d anchors but its summary records %s" % (t, len(rr), sm.get("n_anchors")))
+        ic = {k: j for j, k in enumerate(h)}
+        p = np.array([float(r[ic["P"]]) for r in rr])
+        thr = float(sm["threshold_bonf"])
+        # P is written at %.17g (see the anchor writer), so the cell holds the same
+        # double the flag was decided from: this comparison is exact, no tolerance.
+        badsig = sum(1 for r, pv in zip(rr, p) if (pv < thr) != (r[ic["sig_bonf"]] == "1"))
+        if badsig:
+            raise SystemExit("report: %d row(s) of %s have sig_bonf inconsistent with P < %.6g (summary threshold)"
+                             % (badsig, t, thr))
+        st = np.array([int(r[ic["start_bp"]]) for r in rr])
+        tb = np.array([r[ic["testable"]] == "1" for r in rr])
+        tag = os.path.basename(t)[:-len(".anchors.tsv")] if t.endswith(".anchors.tsv") else os.path.basename(t)
+        jobs.append(dict(table=t, summary=sp, tag=tag, p=p, st=st, tb=tb, chrom=[r[0] for r in rr], thr=thr,
+                         sha256=sm.get("anchors_sha256"), trait=sm.get("trait"), n_sig=int((p < thr).sum())))
+    # 0.7.4: figures are named after the table; two tables with the same name
+    # would overwrite each other's figures, so that is refused before writing
+    tags = [j_["tag"] for j_ in jobs]
+    dup = sorted({x for x in tags if tags.count(x) > 1})
+    if dup:
+        raise SystemExit("report: tables %s share the name(s) %s and would overwrite each other's figures; "
+                         "report them into separate --out directories or rename the tables"
+                         % (", ".join(j_["table"] for j_ in jobs if j_["tag"] in dup), ", ".join(dup)))
+    manifest = []
+    for j_ in jobs:
+        fm = os.path.join(out, "manhattan_%s.svg" % j_["tag"]); fq = os.path.join(out, "qq_%s.svg" % j_["tag"])
+        report.write_manhattan_svg(fm, j_["p"], j_["st"], j_["chrom"], label="M", thr=j_["thr"])
+        report.write_qq_svg(fq, j_["p"][j_["tb"]], label="M")
+        manifest.append(dict(table=os.path.realpath(os.path.abspath(j_["table"])),
+                             summary=os.path.realpath(os.path.abspath(j_["summary"])),
+                             anchors_sha256=j_["sha256"], trait=j_["trait"], threshold_bonf=j_["thr"],
+                             n_anchors=int(len(j_["p"])), n_sig=j_["n_sig"],
+                             manhattan=os.path.basename(fm), manhattan_sha256=_sha256_file(fm),
+                             qq=os.path.basename(fq), qq_sha256=_sha256_file(fq)))
+        done += 1
+    json.dump(dict(hapdc_version=_version(), figures=manifest), open(os.path.join(out, "report_manifest.json"), "w"),
+              indent=1)
+    print("report done: %d table(s) -> %s" % (done, out))
     return 0
 
 
 # ---------------------------------------------------------------- selftest
 def cmd_selftest(a):
-    """End-to-end check of the primary `ms` path (statistic D) and its invariances.
+    """End-to-end check of the `ms` path (anchor statistic M) and its invariances.
 
     Founder-haplotype blocks with known effects are scanned with the same
-    functions `hapdc ms` calls (ld_blocks -> anchors -> ms_scan, variant D).
+    functions `hapdc ms` calls (ld_blocks -> anchors -> ms_scan, statistic M).
     Checks: (1) an additive and (2) a diplotype-specific (compound genotype)
     signal are each detected at their causal anchor below the Bonferroni level;
     (3) over 200 null phenotypes the family-wise rate at that level is <= 0.10; (4) the combined p of a
@@ -851,8 +1355,8 @@ def cmd_selftest(a):
         bl = core.ld_blocks(Hh, pos, dmin=0.8, max_span=200000, min_mk=2)["blocks"]
         anc = M.anchors([(int(s), int(e)) for s, e in bl], 16)
         sc = _Batch(Hh, Y)
-        r = M.ms_scan(sc, anc, variants=("D",), nadd=True, nadds=False)
-        return anc, r["P_MS"]["D"]
+        r = M.ms_scan(sc, anc, variants=("M",), nadd=True, nadds=False)
+        return anc, r["P_MS"]["M"]
 
     c0 = slice(2 * blk, 3 * blk)                         # causal block 2
     def hap_of(Hh, sl):
@@ -922,27 +1426,7 @@ def main(argv=None):
                         "the number dropped is printed and recorded in meta.json")
     q.set_defaults(func=cmd_prep)
 
-    q = sub.add_parser("scan", help="window scan for one trait")
-    q.add_argument("data"); q.add_argument("out"); q.add_argument("trait", type=int)
-    q.add_argument("--units", choices=["ld", "fixed"], default="ld",
-                   help="test units: LD-defined haplotype blocks (default) or fixed marker windows")
-    q.add_argument("--ld-dmin", type=float, default=0.8, help="D-prime threshold for a block cut")
-    q.add_argument("--ld-hapcover", type=float, default=0.8, help="split an LD block until haplotypes with frequency >= --minf cover this fraction of chromosomes")
-    q.add_argument("--ld-maxspan", type=int, default=200000, help="cut blocks at gaps larger than this (bp)")
-    q.add_argument("--wsize", default="4", help="--units fixed: comma separated ladder, e.g. 2,4,8")
-    q.add_argument("--wstep", type=int, default=2)
-    q.add_argument("--minf", type=float, default=0.05)
-    q.add_argument("--minc", type=int, default=5)
-    q.add_argument("--nperm", type=int, default=1000,
-                   help="null replicates by permuting whitened LMM residuals (variance ratio fixed at its estimate)")
-    q.add_argument("--seed", type=int, default=20261110)
-    q.add_argument("--lo", type=int, default=None); q.add_argument("--hi", type=int, default=None)
-    q.add_argument("--quiet", action="store_true")
-    q.add_argument("--trait-name", default=None)
-    q.add_argument("--threads", type=int, default=0, help="BLAS threads (default 1)")
-    q.set_defaults(func=cmd_scan)
-
-    q = sub.add_parser("ms", help="multi-scale anchor scan (primary analysis, statistic D)")
+    q = sub.add_parser("ms", help="multi-scale anchor scan (anchor statistic M, Bonferroni over anchors)")
     q.add_argument("data", help="directory written by `hapdc prep`"); q.add_argument("out")
     q.add_argument("trait", type=int, help="0-based trait column from prep")
     q.add_argument("--covar", default=None, help="tab-separated covariate table: IID then numeric columns, header line; the intercept is always added, do not include it")
@@ -954,7 +1438,8 @@ def main(argv=None):
                    help="phenotype transformation: rank-based inverse normal (default; skipped for binary traits) or none")
     q.add_argument("--chrom", default=None, help="comma separated subset of chromosomes")
     q.add_argument("--n-tests", type=int, default=None,
-                   help="genome-wide anchor count for the Bonferroni threshold when --chrom scans a subset")
+                   help="genome-wide anchor count for the Bonferroni threshold when --chrom scans a subset "
+                        "(must be >= the anchors scanned in this run)")
     q.add_argument("--anchor-min", type=int, default=16, help="minimum markers per anchor")
     q.add_argument("--ld-dmin", type=float, default=0.8); q.add_argument("--ld-maxspan", type=int, default=200000)
     q.add_argument("--ld-hapcover", type=float, default=0.8, help="split an LD block until haplotypes with frequency >= --minf cover this fraction of chromosomes")
@@ -966,9 +1451,7 @@ def main(argv=None):
     q.add_argument("--trait-name", default=None)
     q.add_argument("--kernel-power", choices=["auto", "1"], default="1",
                    help="relationship kernel: 1 = standard GRM (default); auto = spectral power K^g selected by REML (LRT, 1 df, 0.05), sensitivity analysis")
-    q.add_argument("--variants", default="D",
-                   help="comma list of anchor statistics; D (default, column P) is always computed, others add P_<v> columns: "
-                        "M = D + MODEMAX, L = D with A_joint replaced by LRD, LM = L + MODEMAX, LD = D + DOM1, X = MODEMAX alone, Y = LRD alone")
+    q.add_argument("--variants", default="M", help=argparse.SUPPRESS)
     q.add_argument("--kernel", choices=["prep", "A", "AD"], default="prep",
                    help="null-model kernel: prep = GRM written by `prep` (default); A = additive kernel from the phased haplotypes; "
                         "AD = additive + dominance (Vitezica 2013), dominance share by REML")
@@ -981,7 +1464,7 @@ def main(argv=None):
                         "anchors (statistic --dominance-stat) are merged into loci and, at each lead anchor, the LRD "
                         "non-additivity test (DOM1, 1 df), theta and the dominance ratio k = d/a with a bootstrap CI "
                         "are written to OUT/<trait>.dominance.tsv. The lead p-values are recomputed and checked.")
-    g.add_argument("--dominance-stat", default="M", help="detection statistic that defines the loci (default M; D or any --variants entry)")
+    g.add_argument("--dominance-stat", default="M", help=argparse.SUPPRESS)
     g.add_argument("--dominance-gap", type=int, default=1000000, help="merge significant anchors closer than this many bp (default 1e6)")
     g.add_argument("--dominance-boot", type=int, default=500, help="bootstrap replicates for the CI of k (default 500; 0 = none)")
     g.add_argument("--dominance-fdr", type=float, default=0.05, help="Benjamini-Hochberg level of the non-additivity call (default 0.05)")
@@ -990,14 +1473,27 @@ def main(argv=None):
 
     q = sub.add_parser("merge", help="combine per-chromosome `ms` anchor tables with a genome-wide Bonferroni threshold")
     q.add_argument("out", help="output prefix"); q.add_argument("tables", nargs="+")
-    q.add_argument("--alpha", type=float, default=0.05)
+    q.add_argument("--alpha", type=float, default=None,
+                   help="family-wise level, strictly between 0 and 1. Default: the level the inputs record "
+                        "(ms summaries and earlier merges carry it, 0.7.5), else 0.05")
+    q.add_argument("--n-tests", type=int, default=None,
+                   help="size of the Bonferroni family when the merged tables are themselves a subset of the genome "
+                        "(must be >= the number of merged anchors). Default: the family recorded by the inputs when "
+                        "they carry a fixed one (ms --n-tests shards, or a previous merge with a fixed family; 0.7.3/"
+                        "0.7.4), otherwise the merged anchor count")
+    q.add_argument("--expect-chroms", default=None,
+                   help="comma separated chromosomes that must all be present (and nothing else); guards against a missing shard")
     q.set_defaults(func=cmd_merge)
 
-    q = sub.add_parser("report", help="SVG Manhattan and QQ figures of `scan` output (scan_ld.npz or scan_w*.npz); not for `ms` anchor tables",
-                       description="Reads each SCAN directory written by `hapdc scan` (LD units: scan_ld.npz, the default; "
-                                   "fixed windows: scan_w<width>.npz) and writes Manhattan and QQ SVGs per statistic. "
-                                   "`hapdc ms` output (anchor table and summary.json) is not read by this command.")
-    q.add_argument("scans", nargs="+"); q.add_argument("--out", default="report")
+    q = sub.add_parser("dominance-merge", help="combine per-chromosome `ms --dominance` runs of one anchor table; "
+                                               "BH over all loci (0.7.4)")
+    q.add_argument("out", help="output prefix (writes OUT.dominance.tsv and OUT.dominance.json)")
+    q.add_argument("tables", nargs="+", help="OUT/<trait>.dominance.tsv files of the runs (JSON next to each)")
+    q.set_defaults(func=cmd_dominance_merge)
+
+    q = sub.add_parser("report", help="SVG Manhattan and QQ figures of `ms` / `merge` anchor tables")
+    q.add_argument("tables", nargs="+", help="anchor tables (NAME.anchors.tsv with NAME.summary.json next to it)")
+    q.add_argument("--out", default="report")
     q.set_defaults(func=cmd_report)
 
     q = sub.add_parser("selftest", help="known-architecture sanity check")

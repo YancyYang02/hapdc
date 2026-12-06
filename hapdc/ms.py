@@ -27,9 +27,12 @@ import numpy as np
 from .core import _T, acat, t2p
 
 SCALES = ("SNP", "W2", "W4", "W8", "W16", "LD", "ANCHOR")
+# 0.7.2: the five unit-level components of M, in the order they enter its ACAT
+COMPONENTS = ("A_joint", "CELL_F", "SACAT", "NADD_F", "MODEMAX")
+COMP_LABELS = ("SNP",) + COMPONENTS
 WSPEC = {"W2": (2, 1), "W4": (4, 2), "W8": (8, 4), "W16": (16, 8)}
 
-__all__ = ["SCALES", "anchors", "anchor_units", "wacat", "ms_scan"]
+__all__ = ["SCALES", "COMPONENTS", "COMP_LABELS", "anchors", "anchor_units", "wacat", "ms_scan"]
 
 
 def anchors(blocks, min_mk=16, chrom=None):
@@ -140,14 +143,27 @@ def _snp_p(sc, idx):
     return out, valid
 
 
-def ms_scan(sc, anc, which=None, variants=("O", "D"), nadd=True, scales=False, nadds=True):
+def ms_scan(sc, anc, which=None, variants=("M",), nadd=True, scales=False, nadds=True, components=False):
     """Multi-scale scan of the anchors `anc[i]` for i in `which` (default all).
 
     sc : a hapdc.scan.Scan (or subclass with several phenotype columns).
     Unit statistic per variant: "O" = OMNI (A_joint, CELL_F, SACAT);
-    "D" = equal-weight ACAT of A_joint, CELL_F, SACAT and NADD_F.
+    "D" = equal-weight ACAT of A_joint, CELL_F, SACAT and NADD_F (internal only since 0.7.1);
+    "M" = D plus MODEMAX (the primary statistic of `hapdc ms` since 0.7.1).
     Returns dict with P_MS[v] (na, B), P_NADD (na, B), best_scale[v] (na,) for
     column 0, best_unit[v] (na, 2) of the smallest-p unit (column 0), unit counts.
+
+    components=True (variant M, column 0 only; 0.7.2) adds two descriptive
+    outputs that say which test carries an anchor:
+      lead_component (na,)   the smallest-p component of the lead unit: "SNP" when
+                             the lead unit is a single marker, otherwise one of
+                             COMPONENTS (A_joint, CELL_F, SACAT, NADD_F, MODEMAX);
+      P_COMP[q] (na,)        the anchor-level p-value of component q alone, i.e.
+                             the same scale-weighted ACAT as M restricted to q
+                             ("SNP" = the single-marker scale alone).
+    Each P_COMP[q] is a valid p-value on its own, but the smallest of them is not:
+    taking the minimum over components is the selection that M's equal-weight
+    combination avoids. They are labels for interpretation, never a second test.
     """
     which = list(range(len(anc))) if which is None else list(which)
     # unique haplotype intervals across all requested anchors
@@ -252,6 +268,9 @@ def ms_scan(sc, anc, which=None, variants=("O", "D"), nadd=True, scales=False, n
     PNS = np.ones((na, B))
     PSC = {v: {q: np.ones((na, B)) for q in SCALES} for v in variants} if scales else None
     nunits = np.zeros(na, int)
+    comp_on = bool(components) and "M" in variants and res is not None
+    lead_comp = np.empty(na, dtype=object); lead_comp[:] = "none"
+    PCOMP = {q: np.ones(na) for q in COMP_LABELS}
     for r, (i, us) in enumerate(zip(which, plan)):
         a, e, _ = anc[i]
         sl = ["SNP"] * (e - a) + [u[0] for u in us]
@@ -271,8 +290,34 @@ def ms_scan(sc, anc, which=None, variants=("O", "D"), nadd=True, scales=False, n
             slv = [sl[u] for u in sel]
             p, contrib, present = wacat(pl, slv)
             PMS[v][r] = p
-            best[v][r] = present[int(np.argmax(contrib[:, 0]))]
-            bunit[v][r] = iv[sel[int(np.argmin([x[0] for x in pl]))]]
+            # lead unit = smallest-p unit of column 0; lead scale = that unit's scale
+            # (0.7.0 took the scale of the largest ACAT contribution, which could
+            # disagree with the lead unit, e.g. lead_scale=SNP with a multi-marker unit)
+            jl = int(np.argmin([x[0] for x in pl]))
+            best[v][r] = slv[jl]
+            bunit[v][r] = iv[sel[jl]]
+            if comp_on and v == "M":
+                # lead component: the smallest column-0 p among the valid
+                # components of the lead unit (ties go to the earlier entry of
+                # COMPONENTS); a single-marker lead unit is labelled SNP
+                ul = sel[jl]
+                if ul < e - a:
+                    lead_comp[r] = "SNP"
+                else:
+                    kk = ks[ul - (e - a)]
+                    cand = [(float(P[q][kk][0]), q) for q in COMPONENTS if V[q][kk]]
+                    lead_comp[r] = min(cand, key=lambda t: t[0])[1] if cand else "none"
+                # component-only anchor p-values (column 0)
+                ps_ = [snp[u][:1] for u in range(e - a) if snpv[u]]
+                if ps_:
+                    PCOMP["SNP"][r] = wacat(ps_, ["SNP"] * len(ps_))[0][0]
+                for q in COMPONENTS:
+                    pq, sq = [], []
+                    for (scl, _, _), kk in zip(us, ks):
+                        if V[q][kk]:
+                            pq.append(P[q][kk][:1]); sq.append(scl)
+                    if pq:
+                        PCOMP[q][r] = wacat(pq, sq)[0][0]
             if scales:
                 Pv = np.vstack(pl)
                 Pv = np.clip(np.where(Pv >= 1.0 - 1e-12, 1.0 - 1.0 / max(len(pl), 2), Pv), 1e-300, 1.0)
@@ -292,5 +337,8 @@ def ms_scan(sc, anc, which=None, variants=("O", "D"), nadd=True, scales=False, n
                 if pn:
                     dst[r] = wacat(pn, sn)[0]
 
-    return dict(which=which, P_MS=PMS, P_NADD=PNA, best_scale=best, best_unit=bunit,
-                nunits=nunits, n_unique=len(ivals), P_SC=PSC, P_NADDS=PNS)
+    out = dict(which=which, P_MS=PMS, P_NADD=PNA, best_scale=best, best_unit=bunit,
+               nunits=nunits, n_unique=len(ivals), P_SC=PSC, P_NADDS=PNS)
+    if comp_on:
+        out.update(lead_component=lead_comp, P_COMP=PCOMP)
+    return out

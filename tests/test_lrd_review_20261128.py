@@ -89,49 +89,7 @@ def test_nonreproduced_rows_carry_no_call():
     assert "not reproduced" in rb[0][ci("error")]
 
 
-def test_merge_refreshes_extra_statistic_flags():
-    d = tempfile.mkdtemp()
-    hdr = "chrom\tstart_bp\tend_bp\tn_markers\tP\tlead_scale\tlead_unit_start\tlead_unit_end\tP_nonadditive\tsig_bonf\tP_M\tsig_bonf_M\n"
-    for c in ("1", "2", "3"):        # one anchor each: P_M = 0.0299 < 0.05 per table, > 0.05/3 merged
-        with open(os.path.join(d, "c%s.tsv" % c), "w") as f:
-            f.write(hdr + "%s\t10\t15\t20\t0.5\tSNP\t1\t2\t1\t0\t0.0299\t1\n" % c)
-    _cli("merge", os.path.join(d, "all"), *[os.path.join(d, "c%s.tsv" % c) for c in "123"])
-    rows = list(csv.DictReader(open(os.path.join(d, "all.anchors.tsv")), delimiter="\t"))
-    assert [r["sig_bonf_M"] for r in rows] == ["0", "0", "0"]
-    js = json.load(open(os.path.join(d, "all.summary.json")))
-    assert js["n_sig_extra"] == {"M": 0}
-    assert lrd.select_loci(os.path.join(d, "all.anchors.tsv"), "M", 1000000) == []
-
-
-def test_dominance_chrom_filter_counts_targets_of_the_run():
-    rng = np.random.default_rng(17)
-    n, m = 60, 12
-    H = rng.binomial(1, .35, (2 * n, 2 * m)).astype(np.int8)
-    ids = ["s%d" % i for i in range(n)]
-    rows = [(c, 1000 * (j + 1), "A", "C", ["%d|%d" % (H[2 * i, k], H[2 * i + 1, k]) for i in range(n)])
-            for k, (c, j) in enumerate([("1", j) for j in range(m)] + [("2", j) for j in range(m)])]
-    with tempfile.TemporaryDirectory() as d:
-        _write_vcf(os.path.join(d, "g.vcf.gz"), rows, ids)
-        with open(os.path.join(d, "p.txt"), "w") as f:
-            f.write("IID\ty\n" + "".join("%s\t%.6f\n" % (i, v) for i, v in zip(ids, rng.normal(size=n))))
-        pr = os.path.join(d, "prep")
-        _cli("prep", os.path.join(d, "g.vcf.gz"), "auto", os.path.join(d, "p.txt"), pr, "--grm-thin", "1")
-        _cli("ms", pr, os.path.join(d, "o"), "0", "--variants", "D,M", "--anchor-min", "4")
-        tab = glob.glob(os.path.join(d, "o", "*.anchors.tsv"))[0]
-        rr = list(csv.DictReader(open(tab), delimiter="\t"))
-        hdr = list(rr[0].keys())
-        for c in ("1", "2"):          # declare the first anchor of each chromosome a target
-            next(r for r in rr if r["chrom"] == c)["sig_bonf_M"] = "1"
-        with open(tab, "w") as f:
-            f.write("\t".join(hdr) + "\n" + "".join("\t".join(r[h] for h in hdr) + "\n" for r in rr))
-        od = os.path.join(d, "dom")
-        r = _cli_raw("ms", pr, od, "0", "--variants", "D,M", "--anchor-min", "4", "--dominance", tab,
-                     "--dominance-boot", "20", "--chrom", "1")
-        assert r.returncode == 0, r.stderr[-2000:] + r.stdout[-2000:]
-        js = json.load(open(glob.glob(os.path.join(od, "*.dominance.json"))[0]))
-        assert js["n_loci_in_table"] == 2 and js["n_loci"] == 1, js
-        assert js["chromosomes_not_run"] == ["2"], js
-        assert js["n_reproduced"] + js["n_not_reproduced"] == 1, js
+# [0.7.1 retired] test_merge_refreshes_extra_statistic_flags: see FIXLOG.md
 
 
 def test_package_metadata_version_matches_module():

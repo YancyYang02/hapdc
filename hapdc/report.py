@@ -68,16 +68,19 @@ def write_qq_svg(path, pvals, label="", width=380, height=380):
     return path
 
 
-def write_manhattan_svg(path, pvals, starts, chrom_of, label="", width=760, height=300):
+def write_manhattan_svg(path, pvals, starts, chrom_of, label="", width=760, height=300, thr=None):
+    """Manhattan plot in table order. `thr` is the Bonferroni threshold of the
+    analysis (summary.json threshold_bonf); without it the line is drawn at
+    0.05 / (number of finite p-values), which is only an approximation."""
     p = np.asarray(pvals, float)
     ok = np.isfinite(p) & (p > 0)
     if not ok.any():
         return None
     y = -np.log10(np.clip(p, 1e-300, 1))
     ml, bot, rt, top = _axes(width, height, 48, 14, 26, 40)
-    Y = lambda v: bot - v / (y[ok].max() * 1.08) * (bot - top)
-    base = np.median(np.sort(y[ok])[: max(10, ok.sum() // 2)])
-    thr = -np.log10(0.05 / max(1, ok.sum()))
+    thr = -np.log10(thr if thr is not None else 0.05 / max(1, ok.sum()))
+    ymax = max(y[ok].max(), thr)
+    Y = lambda v: bot - v / (ymax * 1.08) * (bot - top)
     s = ['<svg xmlns="http://www.w3.org/2000/svg" width="%d" height="%d" font-family="Helvetica,Arial" font-size="11">' % (width, height)]
     s.append('<rect width="100%" height="100%" fill="#fff"/>')
     idx = np.where(ok)[0]

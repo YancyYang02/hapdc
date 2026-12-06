@@ -1,5 +1,175 @@
 # Changelog
 
+## 0.7.8
+- `MANIFEST.in` contained a single stray line (`x=1`) and nothing else, so the
+  source distribution had no manifest rules at all: setuptools picked up tests
+  and examples only through its defaults, and any file it does not default to
+  would have been silently dropped. It now lists the documentation files and
+  includes `tests/` and `examples/` explicitly; the 0.7.8 sdist ships 50 files
+  with both directories present.
+
+- The dominance table writes `pDOM1` and `q_DOM1` at full precision. `%.6g`
+  printed a q of 0.05000002 as `0.05` next to `nonadditive = 0`, so a row read
+  as a contradiction between its own q and its own call, and q could not be
+  re-derived from the printed p. Both columns now round-trip like `k`, through
+  the same shortest-text rule; the remaining numeric columns keep the short
+  form because the merge compares them within 1e-5 relative. Tables written by
+  0.7.7 and earlier need a re-export for the printed q to match their calls.
+- Version metadata is one number again: `pyproject.toml`, `hapdc.__version__`,
+  `CITATION.cff` (which still said 0.7.2) and `.zenodo.json` now all read 0.7.8.
+
+## 0.7.7 (candidate)
+
+- The dominance table a run writes now reads back as that run's own numbers, so
+  `dominance-merge` accepts every shard the scan produces. The stability and mode
+  labels are re-derived from a row's *printed* cells (below), but the cells print
+  `%.6g`, which rounds: a `k_boot_frac_abs_gt5` of 0.20000005 came out as `0.2`,
+  crossed the `<= 0.2` stability edge, and the run was refused by its own merge
+  (`k_stable` 1 in the row against 0 in the sidecar). A `k_lo`/`k_hi` endpoint just
+  outside `MODE_EDGES` and a `split_boot_agree` just under `SPLIT_AGREE_MIN` failed
+  the same way. The five fields the label rules read — `k`, `k_lo`, `k_hi`,
+  `k_boot_frac_abs_gt5`, `split_boot_agree` — are now written with the shortest
+  text that parses back to the same float (`%.6g` where that is already exact,
+  `repr` otherwise); a test scans the rule functions and fails if a field they read
+  ever drops out of that set. Every other column keeps `%.6g`, because the merge
+  compares those only numerically, within 1e-5 relative, and exactness there would
+  only widen the table.
+- `report` keeps its exact `sig_bonf`-against-threshold check: anchor P cells are
+  written at `%.17g`, so the cell a reader compares is the same double the flag was
+  decided from, and no tolerance is needed. A test asserts that precision rather
+  than the tolerance, so a future short form here fails loudly.
+
+## 0.7.6 (candidate)
+
+- `dominance-merge` no longer refuses the software's own untestable loci. The scan
+  writes a missing statistic as `nan` in the run table and as `null` in its sidecar;
+  0.7.5 compared the two as spellings, so the pair read as a disagreement and the merge
+  stopped. On the formal LRD data two loci are untestable (additive haplotype effects not
+  identifiable given covariates), so no run covering them could be merged at all. All
+  spellings of "missing" now compare equal: empty, `nan`, `-nan`, `inf`, `-inf`, `none`
+  and `null`.
+- `dominance-merge` cross-checks every sidecar field its labels read, not only
+  `pDOM1`: `lrd_testable`, `pDOM1`, `k`, `k_lo`, `k_hi`, `boot_B`, `k_boot_ok`,
+  `k_boot_frac_abs_gt5`, `split_boot_agree`. The refusal names the shard, the locus and
+  every disagreeing field with both values. Editing only `k_lo`/`k_hi` in a sidecar
+  previously merged silently and left a mode label contradicting the interval printed in
+  the same row.
+- `dominance-merge` re-derives stability, direction, point-estimate label and resolved
+  mode from the row's own printed cells and refuses a locus whose labels disagree with
+  them. Rows print `%.6g`, so a full-precision value at a category edge can carry a label
+  the printed interval does not support; such a locus is refused, not mislabelled.
+
+## 0.7.5 (candidate)
+
+- A second `merge` no longer resets the family-wise level (external review). 0.7.4
+  kept the family size across a chained merge but not alpha: merging at 0.001 and
+  then merging the result again recomputed the threshold at the CLI default of
+  0.05, i.e. 50-fold looser, and one anchor flipped to significant on the
+  reviewer's table. The level is now inherited exactly like the family size -- the
+  summary records `alpha`, and every merge reads it back. An explicit `--alpha`
+  still wins over the inherited level and prints a note; inputs recording
+  different levels are refused unless `--alpha` merges them at one level.
+- `dominance-merge` no longer mixes sidecar P values with table rows. BH ranks
+  the full-precision `pDOM1` from the JSON sidecars while every output column came
+  from the run tables, so editing a sidecar produced a line whose
+  `P_DOM1 = 0.709355`, `q = 1e-9` and non-additivity call contradicted each other.
+  Each reproduced row is now checked against its sidecar's P (relative tolerance
+  1e-5) and `lrd_testable`; any disagreement, and any row marked reproduced with
+  no sidecar entry, stops the merge.
+- `dominance-merge` refuses an output that is one of its inputs. Writing over a
+  run table (or its sidecar) destroyed the full-precision statistics the merge
+  needs and left that shard unusable as an input; both output paths are now
+  compared with every input before anything is written.
+- The LRD level must be a level. `--dominance-fdr` accepted 2, -0.1, 0 and 1 --
+  a level of 2 called every locus non-additive -- and `dominance-merge` accepted
+  whatever the sidecars recorded. Both are now checked in (0, 1).
+- `prep --nmax` stops the reader instead of truncating after it. The whole-VCF
+  reader asked the chunk iterator for buffers no larger than the cap, then kept
+  parsing into the next chunk before the cumulative count could trip, so a marker
+  past the cap could still be validated -- and a marker past the cap with a second
+  phase set aborted the run. The cap is now enforced inside the record loop with a
+  kept-marker counter: nothing past it is parsed at all.
+
+## 0.7.4 (candidate)
+
+- A second `merge` no longer loses the fixed family (external review). 0.7.3
+  inherited `ms --n-tests` from the shards, but merging a merged table took the
+  family from that table's row count again: with a 5,000-test family, 7 rows gave
+  7.1e-3 instead of 1e-5 and flipped one insignificant anchor. An input whose
+  recorded `n_tests_bonf` exceeds its own row count, or whose `n_tests_source` is
+  a fixed family, is now a fixed family: all inputs must agree on it and the
+  result is labelled `inputs (fixed family)`. A summary that says `anchors
+  scanned`/`anchors merged` with a larger family is refused as inconsistent.
+  Batch-then-merge summaries keep their threshold.
+- `report` verifies the table instead of trusting it. The table must match its
+  summary's `anchors_sha256`, its row count must equal the summary's
+  `n_anchors`, and `sig_bonf` must agree with `P` at the summary's threshold.
+  Two tables with the same name in one run would overwrite each other's figures
+  and are refused before anything is written (external review case: two
+  `y.anchors.tsv`, one Manhattan and one QQ left; an edited P still plotted).
+  `report_manifest.json` records the table SHA-256, threshold, anchor counts and
+  the SHA-256 of both figures.
+- `prep` no longer lets a dropped marker into the `PS` (phase set) check: a
+  marker filtered for a missing call, multi-allelic, monomorphic or unphased
+  skip used to record its phase sets first and made later valid markers look
+  like a second phase set (external review case). Kept markers with two phase
+  sets are still refused.
+- `ms --dominance` does not write `q_DOM1`, the non-additivity call, `k`
+  stability or the modes when it covers only some chromosomes of the anchor
+  table: BH over a subset is not BH over the family (external review case:
+  `P_DOM1 = 0.03` gave q = 0.03 alone and 0.06 in the full family, which flips
+  the call). Such runs write `bh_scope: partial ...` and the per-locus
+  statistics. New `hapdc dominance-merge OUT RUN...` recombines per-chromosome
+  runs into the joint family: it requires the same anchor table (SHA-256),
+  statistic, merge gap, bootstrap, seed and FDR, refuses overlapping
+  chromosomes and an incomplete locus set, pools `pDOM1` at full precision from
+  the runs' JSON and applies BH once.
+- New columns `bh_n`, `bh_scope` in `<trait>.dominance.tsv`, and
+  `raw_primary`, `bh_scope`, `bh_n`, `anchors_table_sha256`,
+  `dominance_tsv_sha256`, `bad_loci` in `<trait>.dominance.json`.
+- No change to `ms` M, P or the anchor-table layout; `core`, `scan`, `ms`,
+  `modemax`, `nadda`, `kernels` and `report` are byte-identical to 0.7.3.
+
+## 0.7.3 (candidate)
+
+- `hapdc merge` keeps the genome-wide Bonferroni family of its shards. A shard
+  scanned with `ms --chrom ... --n-tests N` records `n_tests_source: --n-tests`;
+  0.7.2 ignored it and re-derived the family from the merged anchor count, which
+  loosened the threshold (external review case: 5e-7 in the shard, 0.025
+  after a default merge; test fixture: 1e-5 vs 0.0071). merge now inherits N (`n_tests_source: shards (ms --n-tests)`),
+  refuses shards that record different N or that mix `--n-tests` with
+  `anchors scanned`, and refuses an explicit `--n-tests` that contradicts N.
+  Shard summaries without `--n-tests` keep the 0.7.2 behaviour.
+- The merge summary now carries `lead_component_sig`, as the `ms` summary does.
+- README: `lead_component = MODEMAX` is descriptive; the MODEMAX dictionary
+  includes the additive direction, so the label alone does not establish a
+  non-additive mode or that a SNP scan would miss the anchor.
+- No change to `ms`, the M statistic, P or the anchor-table layout.
+
+## 0.7.2 (candidate)
+
+- `hapdc ms` reports which test carries each anchor. Seven columns are appended
+  to the anchor table (the first thirteen are unchanged, and so are `P` and
+  `sig_bonf`): `lead_component`, the smallest-p component of the lead unit
+  (`SNP` for a single-marker lead unit, otherwise `A_joint`, `CELL_F`, `SACAT`,
+  `NADD_F` or `MODEMAX`), and `P_SNP`, `P_A_joint`, `P_CELL_F`, `P_SACAT`,
+  `P_NADD_F`, `P_MODEMAX`, the anchor p-value of each component alone (the same
+  scale-weighted ACAT as M restricted to that component). These columns are
+  descriptive: the minimum over components is not a valid p-value and is never
+  thresholded. The summary counts significant anchors by `lead_component`
+  (`lead_component_sig`).
+- Tables of 0.7.1 have a different header and are refused by `merge`, `report`
+  and `--dominance`; re-run `hapdc ms`.
+
+## 0.7.1 (candidate)
+
+- `hapdc ms` reports the M anchor statistic in `P` and its threshold call in
+  `sig_bonf`. The companion summary identifies the statistic and records the
+  table hash and analysis fingerprint.
+- LRD follows up M loci using the threshold, table and analysis identity from
+  the source scan. `merge` checks analysis fingerprints and accepts an explicit
+  expected chromosome set. `report` reads M anchor tables with their summaries.
+
 ## 0.7.0 (2026-12-01)
 
 Second external review of the LRD module (the corrections were first applied in

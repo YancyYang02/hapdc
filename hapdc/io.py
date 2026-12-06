@@ -36,7 +36,7 @@ def check_unique(keys, what):
                             % (what, len(d), ", ".join(map(str, d[:10]))))
 
 
-def iter_vcf(path, chunk=1, unphased="error"):
+def iter_vcf(path, chunk=1, unphased="error", nmax=None):
     """Yield (sample_ids, hap_matrix, meta, dropped) per chunk of markers.
 
     hap_matrix is (n_marker, n_hap) int8 inside a chunk; read_vcf returns the
@@ -51,16 +51,26 @@ def iter_vcf(path, chunk=1, unphased="error"):
     unphased="error" (default) it raises UnphasedError naming the marker and
     sample; with unphased="skip" the marker is dropped and counted under
     "unphased". Unphased homozygotes (`0/0`, `1/1`) are unambiguous and used.
+
+    `nmax`, if given, stops the reader once that many markers have been kept:
+    nothing past the cap is parsed, so a record beyond it cannot abort the run.
     """
     if unphased not in ("error", "skip"):
         raise ValueError("unphased must be 'error' or 'skip'")
     ids = None
+    # phase sets (FORMAT/PS): hapdc joins haplotypes across the whole
+    # chromosome, so a sample whose heterozygous calls on one chromosome carry
+    # more than one phase set has no defined haplotype across them (0.7.1, C01)
+    ps_seen = {}
+    nkept = 0
     keys = ("missing", "monomorphic", "multiallelic", "unphased", "nondiploid")
     G, mk = [], []
     dr = dict.fromkeys(keys, 0)
     opener = gzip.open if str(path).endswith(".gz") else open
     with opener(path, "rt") as f:
         for ln in f:
+            if nmax is not None and nkept >= nmax:
+                break
             if ln.startswith("##"):
                 continue
             p = ln.rstrip("\n").split("\t")
@@ -72,8 +82,14 @@ def iter_vcf(path, chunk=1, unphased="error"):
                 dr["multiallelic"] += 1
                 continue
             gts = [g.split(":", 1)[0] for g in p[9:]]
+            fmt = p[8].split(":") if len(p) > 8 else []
+            ips = fmt.index("PS") if "PS" in fmt else None
             row = np.empty(2 * len(ids), np.int8)
             bad = None
+            # 0.7.4: phase sets of this marker are only recorded once the marker
+            # is kept; a marker dropped later (missing call, multi-allelic,
+            # monomorphic, unphased skip) must not enter the phase-set state
+            ps_row = []
             for j, gt in enumerate(gts):
                 if "|" in gt:
                     a = gt.split("|")
@@ -101,15 +117,29 @@ def iter_vcf(path, chunk=1, unphased="error"):
                     break
                 row[2 * j] = a[0] == "1"
                 row[2 * j + 1] = a[1] == "1"
+                if ips is not None and a[0] != a[1]:
+                    f_ = p[9 + j].split(":")
+                    ps = f_[ips] if len(f_) > ips else "."
+                    if ps not in (".", ""):
+                        ps_row.append((j, ps))
             if bad is not None:
                 dr[bad] += 1
                 continue
             if row.min() == row.max():
                 dr["monomorphic"] += 1
                 continue
+            for j, ps in ps_row:
+                prev = ps_seen.setdefault((p[0], j), ps)
+                if prev != ps:
+                    raise InputError(
+                        "VCF %s: sample %s has more than one phase set (PS %s and %s) on chromosome %s "
+                        "(at %s). hapdc needs each chromosome phased as one haplotype pair; phase the "
+                        "whole chromosome (e.g. population-based phasing) first"
+                        % (path, ids[j], prev, ps, p[0], p[1]))
             G.append(row)
             mk.append((p[0], p[2] if p[2] not in (".", "") else "%s:%s" % (p[0], p[1]),
                        int(p[1]), p[3], p[4]))
+            nkept += 1
             if len(G) >= chunk:
                 yield ids, np.array(G), mk, dr
                 G, mk = [], []
@@ -122,14 +152,21 @@ def read_vcf(path, nmax=None, unphased="error"):
     """Read a whole phased VCF. Returns (ids, H (n_hap, m) int8, meta, dropped).
 
     `dropped` counts markers skipped per reason (see iter_vcf). nmax, if given,
-    caps the number of markers read. unphased: "error" (default) or "skip",
-    see iter_vcf.
+    caps the number of markers read: the cap is enforced by the reader, not after
+    it, so no record past the cap is parsed or validated at all (0.7.5 -- a marker
+    beyond the cap with an unresolved phase set used to abort the run). unphased:
+    "error" (default) or "skip", see iter_vcf.
     """
     ids = None
     outs = []
     dropped = {}
     nread = 0
-    for cids, G, mk, dr in iter_vcf(path, chunk=2000, unphased=unphased):
+    if nmax is not None:
+        nmax = int(nmax)
+        if nmax < 1:
+            raise InputError("nmax must be a positive marker count (got %s)" % nmax)
+    chunk = 2000 if not nmax else max(1, min(2000, int(nmax)))
+    for cids, G, mk, dr in iter_vcf(path, chunk=chunk, unphased=unphased, nmax=nmax):
         if ids is None:
             ids = cids
         if len(mk):
@@ -187,6 +224,18 @@ def match_ids(vcf_ids, grm_iids, grm_fids=None, return_mode=False):
     selected mode (iid or fid_iid) for phenotype/covariate alignment.
     """
     check_unique(vcf_ids, "VCF samples")
+    if grm_fids is not None:
+        # A VCF name that is the IID of one GRM row and the FID_IID of another
+        # row names two different samples; refuse instead of picking one (C02).
+        by_iid = {}
+        for j, i_ in enumerate(grm_iids):
+            by_iid.setdefault(i_, []).append(j)
+        by_comp = {"%s_%s" % (f, i): j for j, (f, i) in enumerate(zip(grm_fids, grm_iids))}
+        amb = [v for v in vcf_ids if v in by_comp and v in by_iid and by_iid[v] != [by_comp[v]]]
+        if amb:
+            raise IdentityError("VCF sample name(s) %s match one GRM row by IID and another GRM row by FID_IID; "
+                                "the sample mapping is ambiguous. Rename the samples so that VCF names and GRM "
+                                "IIDs are unique and identical" % ", ".join(amb[:10]))
     mode = "iid"
     keys = list(grm_iids)
     d = _dups(keys)

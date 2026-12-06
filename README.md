@@ -10,9 +10,9 @@ a genomic region on a quantitative or binary trait, in a linear mixed model
 that accounts for population structure through a genomic relationship matrix.
 Each anchor region is tested at seven scales at once -- single markers,
 sliding windows of 2 to 16 markers, LD blocks and the whole anchor -- and the
-per-scale p-values are combined by ACAT into one p-value per anchor. The
-genome-wide threshold is a Bonferroni correction over anchors; an empirical
-threshold from phenotype permutation can be used instead.
+per-scale evidence is combined into the M association p-value for each
+anchor. The default genome-wide threshold uses Bonferroni correction over
+anchors. The latent rank-one dominance (LRD) model characterises detected loci.
 
 ## Install
 
@@ -32,9 +32,20 @@ no external binary, no R.
 # 1. intersect a phased VCF, a GRM and a phenotype table
 hapdc prep genotypes.vcf.gz auto pheno.txt out/prep
 
-# 2. multi-scale anchor scan of trait column 0
-hapdc ms out/prep out/ms0 0 --anchor-min 16 --jobs 8
+# 2. M association scan of trait column 0
+hapdc ms out/prep out/ms0 0 --transform int
+
+# 3. LRD follow-up. Replace trait with the name in the phenotype header.
+hapdc ms out/prep out/lrd0 0 --transform int \
+  --dominance out/ms0/trait.anchors.tsv
 ```
+
+`prep` accepts only fully phased biallelic diploid markers. A marker that is
+dropped (missing call, multi-allelic, monomorphic, or unphased with
+`--skip-unphased`) does not enter the `PS` check: only the kept markers must
+agree on one phase set per sample and chromosome (0.7.4). A marker that is
+kept and carries a second phase set for a sample is still refused, because
+hapdc joins haplotypes across the whole chromosome.
 
 `prep` writes the haplotype arrays, the relationship matrix and the phenotype
 matrix into one directory. `ms` reads that directory and writes, for the trait
@@ -57,15 +68,20 @@ null, and no anchor table; a completed run has `"status": "completed"`.
 | column | meaning |
 | --- | --- |
 | `chrom`, `start_bp`, `end_bp`, `n_markers` | anchor position and size |
-| `P` | anchor p-value (statistic D, combined over the seven scales), written with 17 significant digits so that it reads back as the same double |
+| `P` | anchor p-value (statistic M, combined over the seven scales), written with 17 significant digits so that it reads back as the same double |
 | `lead_scale`, `lead_unit_start`, `lead_unit_end` | scale and position of the unit with the smallest p-value |
 | `P_nonadditive` | scale-weighted ACAT of the `NADD_F` p-values in the anchor: departure from additivity *of the grouped haplotype classes* (after rare-haplotype reassignment), not a test against every additive SNP model (see "What is tested") |
-| `sig_bonf` | 1 if `P` < 0.05 / number of anchors |
+| `sig_bonf` | 1 if M is below the Bonferroni threshold recorded in the companion summary |
+| `first_marker`, `last_marker` | zero-based prep marker indices for the anchor |
+| `testable` | 1 if at least one unit gives a defined test |
+| `lead_component` | the test that gives the lead unit its p-value: `SNP` (single-marker lead unit), `A_joint` (haplotype-additive), `CELL_F` (diplotype cells), `SACAT` (single markers of the unit combined), `NADD_F` (departure from haplotype additivity) or `MODEMAX` (best of the prespecified modes of inheritance). The label is descriptive: the `MODEMAX` dictionary contains the additive direction as well as recessive, heterozygote and carrier directions, so `MODEMAX` does not by itself show dominance, recessiveness or that a single-marker scan would miss the anchor; use `--dominance` and an explicit SNP comparison for such claims |
+| `P_SNP`, `P_A_joint`, `P_CELL_F`, `P_SACAT`, `P_NADD_F`, `P_MODEMAX` | anchor p-value of each component alone: the scale-weighted ACAT of M restricted to that component (`P_SNP`: the single-marker scale). Each is a valid p-value by itself; the smallest of them is not, so they describe a significant anchor and are never used to call one |
 
 `<trait>.summary.json` records the sample size, number of anchors, Bonferroni
 threshold, number of significant anchors, the genomic-control lambda of the
 anchor p-values, the phenotype transform actually applied, the covariates used
 and any covariates dropped by the rank check (with the reason), every option,
+the statistic identifier `M`, a file hash and an analysis fingerprint,
 and a provenance block (hapdc, Python, NumPy and SciPy versions, the command
 line, and for every input file its absolute path, size, MD5 and SHA-256; inputs
 are keyed by absolute path plus MD5, so files with the same name in different
@@ -74,21 +90,36 @@ trait, sample size, transform, covariates, hapdc version and key options read
 from the table's own `summary.json`.
 
 `hapdc merge PREFIX TABLE...` combines per-chromosome tables and recomputes the
-Bonferroni threshold over all anchors. The output is `PREFIX.anchors.tsv` and
+Bonferroni threshold over all anchors. If the shards were scanned with
+`ms --n-tests N` (a genome-wide family), merge keeps that N instead of the
+merged anchor count; shards with different N, or a mixture of shards with and
+without `--n-tests`, are refused, and an explicit `merge --n-tests` must equal N
+(0.7.3). A later merge of such a merged table keeps the family too: an input
+whose recorded `n_tests_bonf` exceeds its own row count (or whose
+`n_tests_source` is a fixed family) is a fixed family, every input must then
+agree on it, and the result is labelled `inputs (fixed family)`; a summary that
+says `anchors scanned`/`anchors merged` but records a larger family is refused
+as inconsistent (0.7.4). The output is `PREFIX.anchors.tsv` and
 `PREFIX.summary.json`; if the name already ends in `.tsv` (for example
 `all.tsv` or `all.anchors.tsv`) the table is written there and the summary
 next to it with the `.tsv` or `.anchors.tsv` suffix replaced by
-`.summary.json`. Tables that store P at 4 or fewer significant
-digits are still accepted; `merge` prints a warning and lists them under
-`low_precision_tables`, because an anchor next to the threshold may then be
-classified differently from the full-precision value. A shard whose
-`summary.json` records `FAILED` is not merged. The summary of each input table
-is looked up with the same naming rule (`a.anchors.tsv`, `a.tsv` and `a` all
-use `a.summary.json`; `a.b.tsv` uses `a.b.summary.json`).
+`.summary.json`. Each shard needs a completed M summary with the table hash
+and matching analysis fingerprint. Use `--expect-chroms` to check the exact
+chromosome set. The summary of each input table is looked up with the same
+naming rule (`a.anchors.tsv`, `a.tsv` and `a` all use `a.summary.json`;
+`a.b.tsv` uses `a.b.summary.json`).
 
-`hapdc report SCAN_DIR...` draws Manhattan and QQ SVGs from the output of
-`hapdc scan` (`scan_ld.npz` for LD units, the default, or `scan_w<width>.npz`
-for fixed windows). It does not read `ms` anchor tables.
+`hapdc report TABLE... --out FIGURES` draws Manhattan and QQ SVGs from the
+anchor tables produced by `ms` or `merge` and reads the Bonferroni threshold
+from each companion summary. The QQ plot uses testable anchors. Since 0.7.4 a
+figure is only drawn from a table that passes the same checks as `merge` and
+`--dominance`: the table must match its summary's `anchors_sha256`, its row
+count must equal the summary's `n_anchors`, and its `sig_bonf` column must
+agree with `P` at the summary's threshold. Figures are named after the table,
+so two tables with the same name in one run would overwrite each other's
+figures and are refused. `FIGURES/report_manifest.json` records, per table, the
+absolute paths, the table's SHA-256, the number of anchors and significant
+anchors, the threshold and the SHA-256 of both written figures.
 
 ### Reading lambda_gc
 
@@ -100,8 +131,8 @@ transform; a low lambda neither shows nor rules out a miscalibrated tail. No
 generic reference range is built in. If you have a condition-matched null range
 (lambda over null phenotypes scanned with the same panel and options), pass it
 as `--lambda-ref LO,HI` and the scan reports whether the observed value lies in
-it; this never changes the threshold. To check calibration, use the permutation
-threshold under "Thresholds".
+it; this never changes the threshold. Use a design-matched null simulation
+or permutation study to evaluate the scan-level error rate.
 
 ## Inputs
 
@@ -182,7 +213,7 @@ samples are reordered. A unit or marker that admits no test (for example a
 monomorphic marker, or one explained by the covariates) is left out of the
 combination; this is decided from the genotypes and covariates alone, so a
 phenotype gets the same p-value whether it is scanned alone or together with
-other traits. Four statistics are computed per unit from the same mixed-model
+other traits. Five components are computed per unit from the same mixed-model
 fit (variance ratio estimated once per trait by REML under the null model):
 
 * `A_joint` -- joint F test of the haplotype-class dosages against the null
@@ -194,7 +225,9 @@ fit (variance ratio estimated once per trait by REML under the null model):
   dosages: departure from additivity of the grouped haplotype classes. A small
   `NADD_F` does not by itself exclude an additive effect of a marker that the
   grouping merges or splits; the scan can also compute `NADD_FS`, which
-  conditions on the class dosages and on every single-marker dosage of the unit.
+  conditions on the class dosages and on every single-marker dosage of the unit;
+* `MODEMAX` -- largest absolute t-statistic over prespecified inheritance
+  directions, with a Hunter–Worsley union-bound p-value.
 
 Degrees of freedom are the actual rank differences of the nested designs, from a
 column-pivoted QR with relative tolerance 1e-8: for `A_joint` the numerator df
@@ -203,25 +236,13 @@ for `CELL_F` and `NADD_F`; the denominator df is n - rank of the larger design.
 With nk retained classes and no further dependency `A_joint` has nk - 1 df, but
 that is not assumed.
 
-The unit p-value is the equal-weight ACAT of the four. The anchor p-value is
+The M unit p-value is the equal-weight ACAT of its defined components. The anchor p-value is
 the ACAT of all unit p-values, with every scale given total weight 1 split
 equally among its units, so that no scale dominates because it has many
 units. Every anchor contributes exactly one p-value, which is what the
 Bonferroni correction below counts.
 
-## Additional statistics (`--variants`)
-
-`D` (column `P`) is always computed. `--variants M,LD,...` adds one column
-`P_<v>` and one Bonferroni flag `sig_bonf_<v>` per extra statistic, computed
-from the same units, the same null-model fit and the same anchor combination:
-
-| variant | unit statistics combined by ACAT |
-| --- | --- |
-| `M` | `A_joint`, `CELL_F`, `SACAT`, `NADD_F` and `MODEMAX` (recommended detection statistic) |
-| `X` | `MODEMAX` alone (exploratory) |
-| `LD` | the four of `D` plus `DOM1` |
-| `L`, `LM` | `A_joint` replaced by the LRD test (with or without `MODEMAX`) |
-| `Y` | the LRD test alone (exploratory) |
+### MODEMAX directions
 
 `MODEMAX` is the largest |t| over a prespecified dictionary of
 one-degree-of-freedom mode-of-inheritance directions (additive, recessive,
@@ -233,20 +254,17 @@ dependence among the directions.
 ## Mode of inheritance of detected loci (`--dominance`)
 
 ```bash
-hapdc ms out/prep out/ms0 0 --variants M                       # detection
-hapdc ms out/prep out/ms0 0 --variants M \
-      --dominance out/ms0/<trait>.anchors.tsv                    # characterisation
+hapdc ms out/prep out/ms0 0 --transform int
+hapdc ms out/prep out/lrd0 0 --transform int \
+  --dominance out/ms0/trait.anchors.tsv
 ```
 
-The second call must use the same data and options as the scan that wrote the
-anchor table. It adds no detections. The significant anchors of the detection
-statistic (`--dominance-stat`, default `M`) are merged into loci when closer
-than `--dominance-gap` bp (default 1 Mb). For each locus the anchor with the
-smallest p-value (the lead) is re-scanned, and its p-value must match the
-stored one (|log p_re - log p_stored| < 1e-4 for both the detection statistic
-and D). A locus that fails this check is written with `reproduced = False` and
-reproduction diagnostics only (no q-value, call, `k` or mode), is left out of
-the multiple-testing correction, and makes the command exit with status 2.
+Use the same prep, phenotype, covariates and scan options as in the source
+analysis. The LRD command verifies the source table hash and analysis
+fingerprint. Its locus list comes from significant M anchors under the
+source summary's threshold. Nearby anchors are joined with `--dominance-gap`
+(default 1 Mb), and the smallest M p-value in each locus is reproduced at
+its lead anchor. Loci that fail reproduction are excluded from inference.
 With `--chrom`, only loci on the listed chromosomes are analysed; the summary
 records `n_loci` (loci of this run), `n_loci_in_table` and the chromosomes not run.
 
@@ -289,8 +307,8 @@ rank-one dominance (LRD) model:
   diplotype indicators (`nfrac_copies` counts such copies).
 * LRD is defined only when every additive haplotype contrast of the unit is
   identifiable beyond the covariates (`dfa = nk - 1`). Otherwise `lrd_testable`
-  is 0, `lrd_reason` says why, and no `pDOM1`, `k`, q-value or label is given;
-  in the scan the L/LD/LM variants fall back to `A_joint` for that unit.
+  is 0, `lrd_reason` gives the reason, and inferential results for that
+  unit are unavailable.
 
 `k` is the dominance ratio of the best two-group haplotype partition, not of
 the causal variant. Under incomplete tagging it is biased, and the bias can go
@@ -335,15 +353,46 @@ Output: `<trait>.dominance.tsv`, one row per locus, with columns `locus`,
 `lead_p_recomputed`, `reproduced`, the unit (`scale`, `unit_start`,
 `unit_end`, `nk`, `dfa`), the statistics above, `q_DOM1`, `nonadditive`,
 `k_stable`, `k_direction`, `mode_point_estimate`, `mode_resolved`, the split
-columns and the `anchor_*` columns. `<trait>.dominance.json` records the
-counts, the label rule and the provenance, including the MD5 of the anchor
-table.
+columns and the `anchor_*` columns, plus `bh_n` and `bh_scope`. `q_DOM1` is a
+Benjamini-Hochberg q-value whose family is the testable loci of the run, so it
+is only comparable across runs when every run has the whole family.
+
+A run that covers only some chromosomes of the anchor table (`--chrom`) has a
+partial family: it writes the per-locus LRD statistics but no `q_DOM1`, no
+`nonadditive` call, no stability and no modes, and `bh_scope` says so. Combine
+such runs with
+
+```bash
+hapdc dominance-merge out/lrd_all out/lrd_chr*.dominance.tsv
+```
+
+which requires the runs to share the anchor table (SHA-256), statistic, merge
+gap, bootstrap count, seed and FDR level, refuses overlapping chromosomes and
+an incomplete set of loci, pools the raw `pDOM1` at full precision from the
+runs' JSON and applies BH once over all loci of the anchor table. The output
+`OUT.dominance.tsv` is laid out as a single-run file. Do not concatenate
+per-chromosome `.dominance.tsv` files: the q-values of a subset are smaller
+than those of the full family. Each reproduced row is checked against its
+sidecar's full-precision `pDOM1` and `lrd_testable` before it is ranked, so a
+sidecar edited away from its table stops the merge instead of producing a row
+whose P, q and non-additivity call disagree; an output path that coincides with
+one of the inputs is refused, and the FDR level must lie in (0, 1).
+
+`<trait>.dominance.json` records the counts, the label rule, the BH scope, the
+raw primary LRD keys of every reproduced locus (so that `dominance-merge` can
+recompute the family), the SHA-256 of the table and the provenance of the
+anchor table.
 
 ## Thresholds
 
 The default is Bonferroni over the number of anchors. For a genome-wide
 empirical threshold, permute the phenotype, rescan, and take the 5% quantile of
 the per-permutation minimum anchor p-value.
+
+`merge` takes the family size and the level from its inputs, so a chained merge
+keeps the threshold it was given; `--alpha` overrides the inherited level (with a
+note) and `--n-tests` must equal the recorded family. Passing neither is the
+plain case: the family is the number of merged anchors and the level is 0.05.
 
 ## Options worth knowing
 
@@ -361,7 +410,7 @@ the per-permutation minimum anchor p-value.
 hapdc selftest
 ```
 
-Runs the same path as `hapdc ms` (LD blocks, anchors, the combined statistic D)
+Runs the same path as `hapdc ms` (LD blocks, anchors, the combined statistic M)
 on founder haplotypes with a known architecture and checks that (1) an additive
 and (2) a diplotype-specific effect are each detected at the causal anchor
 below the Bonferroni level; (3) over 200 null phenotypes the family-wise rate at

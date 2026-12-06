@@ -47,7 +47,7 @@ jobs:
           test "$v_pkg" = "$v_cff"
       - name: regression tests
         run: python -m pytest -q tests
-      - name: selftest (main D pipeline)
+      - name: selftest (M association pipeline)
         run: hapdc selftest
       - name: toy example
         shell: bash
