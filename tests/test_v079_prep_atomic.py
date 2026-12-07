@@ -147,8 +147,8 @@ def test_interrupted_commit_leaves_a_directory_ms_refuses(tmp_path, monkeypatch,
     real, n = os.replace, {"place": 0}
 
     def flaky(src, dst):
-        into_old = os.path.basename(os.path.dirname(dst)) == "old"
-        from_old = os.path.basename(os.path.dirname(src)) == "old"
+        into_old = ".prep-backup-" in dst
+        from_old = ".prep-backup-" in src
         staged = ".prep-staging-" in src and not from_old and not into_old
         if phase == "aside" and into_old and os.path.basename(src) == "hap.npy":
             raise OSError("simulated crash moving old files aside")
@@ -165,6 +165,10 @@ def test_interrupted_commit_leaves_a_directory_ms_refuses(tmp_path, monkeypatch,
     assert not [x for x in os.listdir(d) if x.startswith(".prep-staging-")]
     assert not os.path.exists(os.path.join(d, cli.PREP_LOCK))
     if phase == "place_norestore":
+        # 0.7.11: the previous files are kept in the backup, not deleted
+        bk = [x for x in os.listdir(d) if x.startswith(".prep-backup-")]
+        assert len(bk) == 1
+        assert hashlib.md5(open(os.path.join(d, bk[0], "hap.npy"), "rb").read()).hexdigest() == old["hap.npy"]
         assert not os.path.exists(os.path.join(d, "meta.json"))
         with pytest.raises(io.InputError, match="meta.json is missing"):
             cli._check_prep_dir(d)

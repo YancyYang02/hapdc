@@ -1,7 +1,7 @@
 {
  "title": "hapdc: multi-scale haplotype and diplotype scan for genome-wide association",
  "upload_type": "software",
- "version": "0.7.10",
+ "version": "0.7.11",
  "description": "hapdc tests haplotype and diplotype effects in genomic windows and LD-defined units at several scales, using a linear mixed model with a genomic relationship matrix. Includes a command-line interface, regression tests, a self-test and a toy example dataset.",
  "creators": [
   {

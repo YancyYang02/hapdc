@@ -58,12 +58,21 @@ def _race(monkeypatch, stage, action):
 def test_rewrite_after_meta_is_read_is_refused(tmp_path, monkeypatch):
     vcf, ph, d = _prep(tmp_path)
     ph2 = _new_pheno(ph, tmp_path / "ph2.txt")
+    old = _digest(d)
+    assert _ms(d, tmp_path / "clean") == 0
     fired = _race(monkeypatch, "meta", lambda: run(["prep", vcf, "auto", ph2, d]))
     rc = _ms(d, tmp_path / "ms")
-    assert fired == [0]
-    assert rc != 0
-    assert not [x for x in os.listdir(tmp_path / "ms") if x.endswith(".anchors.tsv")] \
-        if os.path.isdir(tmp_path / "ms") else True
+    assert len(fired) == 1
+    if fired[0] == 0:
+        # POSIX: the new prep landed after meta.json was read; ms refuses
+        assert rc != 0
+        assert not [x for x in os.listdir(tmp_path / "ms") if x.endswith(".anchors.tsv")] \
+            if os.path.isdir(tmp_path / "ms") else True
+    else:
+        # Windows (0.7.11): ms holds meta.json open, so prep cannot move it
+        # aside; prep stops, the directory is unchanged and ms scans it
+        assert rc == 0 and _p(tmp_path / "ms") == _p(tmp_path / "clean")
+        assert {k: v for k, v in _digest(d).items() if k != cli.PREP_LOCK} == old
 
 
 @pytest.mark.parametrize("stage", ["opened", "loaded"])

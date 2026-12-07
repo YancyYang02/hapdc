@@ -179,10 +179,66 @@ def _prep_unlock(p):
         pass
 
 
+def _prep_restore(out, bak, moved, placed):
+    """Put the files moved aside into `bak` back into `out` (0.7.11).
+
+    New files already placed are removed or overwritten; data files go back
+    first and meta.json last, and only if every data file is back, so a
+    directory that cannot be fully restored has no meta.json and `ms` refuses
+    it. Returns (lost, meta_left): files still only in `bak`, and whether a
+    meta.json could not be removed from `out` after an incomplete restore."""
+    lost = []
+    for fn in placed:
+        if fn not in moved:
+            try:
+                os.remove(os.path.join(out, fn))
+            except FileNotFoundError:
+                pass
+            except OSError:
+                lost.append(fn)
+    for fn in [f for f in moved if f != "meta.json"]:
+        try:
+            os.replace(os.path.join(bak, fn), os.path.join(out, fn))
+        except OSError:
+            lost.append(fn)
+    if "meta.json" in moved:
+        if lost:
+            lost.append("meta.json")      # kept in the backup on purpose
+        else:
+            try:
+                os.replace(os.path.join(bak, "meta.json"), os.path.join(out, "meta.json"))
+            except OSError:
+                lost.append("meta.json")
+    meta_left = False
+    if lost and os.path.exists(os.path.join(out, "meta.json")):
+        try:
+            os.remove(os.path.join(out, "meta.json"))
+        except OSError:
+            meta_left = True
+    return lost, meta_left
+
+
+def _prep_restore_error(out, bak, e, lost, meta_left, phase):
+    if not lost:
+        return io.InputError("prep: %s the files in %s failed (%s%s). Every previous file was put back, so the "
+                             "directory holds the previous prep unchanged; nothing new was written. Write to a new "
+                             "directory, or rerun when that scan has finished"
+                             % (phase, out, e, "; is `hapdc ms` reading this directory?" if phase == "moving aside" else ""))
+    return io.InputError(
+        "prep: %s the files in %s failed (%s), and putting the previous files back also failed for %s. The previous "
+        "prep is NOT intact in %s; its files are kept in %s (copy them back by hand once the cause is fixed, or delete "
+        "the directory and rerun prep). %s" % (
+            phase, out, e, ", ".join(lost), out, bak,
+            "WARNING: meta.json could not be removed from %s; do not run `hapdc ms` on it." % out if meta_left else
+            "%s has no meta.json, so `hapdc ms` refuses it." % out))
+
+
 def _prep_commit_locked(out, writers, meta_d):
     import tempfile
     import shutil
     stage = tempfile.mkdtemp(prefix=".prep-staging-", dir=out)
+    bak = None
+    keep_bak = False
     try:
         files = {}
         for key, fn in PREP_DATA:
@@ -194,58 +250,34 @@ def _prep_commit_locked(out, writers, meta_d):
         meta_d = dict(meta_d, files=files)
         with open(os.path.join(stage, "meta.json"), "w") as f:
             json.dump(meta_d, f, indent=1)
-        # Move the old files aside first (meta.json first), and put them back
-        # if any of them cannot be moved: on Windows a file that a running
-        # `ms` has memory-mapped cannot be renamed, and the directory must then
-        # stay as it was rather than half replaced.
-        old = os.path.join(stage, "old")
-        os.mkdir(old)
-        moved = []
+        # Move the old files aside first (meta.json first) into a backup
+        # directory, then move the new ones in (meta.json last). If either step
+        # fails the old files are put back; if that also fails the backup is
+        # kept and named in the error, never deleted.
+        bak = tempfile.mkdtemp(prefix=".prep-backup-", dir=out)
+        moved, placed = [], []
         try:
             for fn in ["meta.json"] + [fn for _, fn in PREP_DATA]:
                 src = os.path.join(out, fn)
                 if os.path.exists(src):
-                    os.replace(src, os.path.join(old, fn))
+                    os.replace(src, os.path.join(bak, fn))
                     moved.append(fn)
         except OSError as e:
-            for fn in reversed(moved):
-                try:
-                    os.replace(os.path.join(old, fn), os.path.join(out, fn))
-                except OSError:
-                    pass
-            raise io.InputError("prep: cannot replace the files in %s (%s; is `hapdc ms` reading this directory?). "
-                                "The directory was left as it was; nothing was written. Write to a new directory, "
-                                "or rerun when that scan has finished" % (out, e))
-        placed = []
+            lost, meta_left = _prep_restore(out, bak, moved, placed)
+            keep_bak = bool(lost)
+            raise _prep_restore_error(out, bak, e, lost, meta_left, "moving aside")
         try:
             for fn in [fn for _, fn in PREP_DATA] + ["meta.json"]:
                 os.replace(os.path.join(stage, fn), os.path.join(out, fn))
                 placed.append(fn)
         except OSError as e:
-            # put the previous prep back; meta.json goes last, so a directory
-            # that cannot be fully restored has no meta.json and `ms` refuses it
-            lost = []
-            for fn in reversed(placed):
-                try:
-                    os.remove(os.path.join(out, fn))
-                except OSError:
-                    pass
-            for fn in [f for f in moved if f != "meta.json"] + [f for f in moved if f == "meta.json"]:
-                try:
-                    os.replace(os.path.join(old, fn), os.path.join(out, fn))
-                except OSError:
-                    lost.append(fn)
-            if lost and "meta.json" in moved and "meta.json" not in lost:
-                try:
-                    os.remove(os.path.join(out, "meta.json"))
-                except OSError:
-                    pass
-            raise io.InputError("prep: replacing the files in %s failed (%s); %s" % (
-                out, e, "the previous prep directory was restored unchanged" if not lost else
-                "the previous files could not all be restored (%s), so meta.json was removed and `hapdc ms` will "
-                "refuse this directory; rerun prep" % ", ".join(lost)))
+            lost, meta_left = _prep_restore(out, bak, moved, placed)
+            keep_bak = bool(lost)
+            raise _prep_restore_error(out, bak, e, lost, meta_left, "replacing")
     finally:
         shutil.rmtree(stage, ignore_errors=True)
+        if bak is not None and not keep_bak:
+            shutil.rmtree(bak, ignore_errors=True)
 
 
 def _race_point(stage, data):
@@ -266,6 +298,12 @@ def _prep_lock_note(data):
     return ""
 
 
+def _file_ident(st):
+    """Identity of a file for the legacy snapshot check: device, inode (file
+    index on Windows), size and modification time in ns."""
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+
+
 def _snapshot_prep(data, load=True):
     """Read one consistent prep directory (0.7.10).
 
@@ -280,17 +318,25 @@ def _snapshot_prep(data, load=True):
     import hashlib
     mp = os.path.join(data, "meta.json")
     try:
-        with open(mp, "rb") as f:
-            mb = f.read()
+        mf = open(mp, "rb")
     except FileNotFoundError:
         raise io.InputError("%s is not a complete prep directory: meta.json is missing (an interrupted or "
                             "failed `hapdc prep`?).%s Rerun prep, preferably into a new directory"
                             % (data, _prep_lock_note(data)))
+    # meta.json stays open until every data file is loaded: a prep cannot then
+    # rename it on Windows, and on POSIX the held handle lets the legacy path
+    # below detect that the directory was replaced after meta.json was read
+    try:
+        mb = mf.read()
+    except BaseException:
+        mf.close()
+        raise
     meta_j = json.loads(mb.decode("utf8"))
     pins = {mp: dict(md5=hashlib.md5(mb).hexdigest(), sha256=hashlib.sha256(mb).hexdigest(), bytes=len(mb))}
     _race_point("meta", data)
     rec = meta_j.get("files")
     handles, bad = {}, []
+    ident = {mp: _file_ident(os.fstat(mf.fileno()))}
     try:
         for _, fn in PREP_DATA:
             p = os.path.join(data, fn)
@@ -300,6 +346,7 @@ def _snapshot_prep(data, load=True):
                 bad.append("%s missing" % fn)
                 continue
             handles[fn] = f
+            ident[p] = _file_ident(os.fstat(f.fileno()))
             h5, h2, nb = hashlib.md5(), hashlib.sha256(), 0
             for b in iter(lambda: f.read(1 << 22), b""):
                 h5.update(b); h2.update(b); nb += len(b)
@@ -319,7 +366,7 @@ def _snapshot_prep(data, load=True):
             # meta.json last, so in a directory from one run none of the three is
             # newer than meta.json. A later prep that failed after its genotype
             # step leaves them newer: that is the mixed state, refused here.
-            mt = os.path.getmtime(mp)
+            mt = os.fstat(mf.fileno()).st_mtime
             newer = [fn for fn in ("eig.npz", "K_keep.npy", "hap.npy")
                      if os.path.join(data, fn) in pins and pins[os.path.join(data, fn)]["mtime"] > mt + 2]
             if newer:
@@ -342,12 +389,42 @@ def _snapshot_prep(data, load=True):
                           K=np.load(handles["K_keep.npy"]).astype(float),
                           keep_rows=np.load(handles["keep.npy"]),
                           markers=[tuple(x) for x in json.loads(handles["markers.json"].read().decode("utf8"))[0]])
+        if not rec:
+            # 0.7.11: a legacy meta.json records no checksums, so nothing above
+            # ties the data files to the meta.json that was read. Require that,
+            # now that every file is loaded, each path in the directory is still
+            # the very file this run opened and that none of them was rewritten:
+            # then meta.json and the data were one directory at this moment.
+            # A prep that replaced the directory after meta.json was read
+            # (moving files aside, placing new ones, meta.json last) always
+            # fails this test, so its phenotypes cannot be scanned under the
+            # trait names of the earlier meta.json.
+            f_all = dict(handles)
+            f_all["meta.json"] = mf
+            moved = []
+            for fn, f in sorted(f_all.items()):
+                p = os.path.join(data, fn)
+                try:
+                    now = _file_ident(os.stat(p))
+                except OSError:
+                    now = None
+                if now != ident[p] or _file_ident(os.fstat(f.fileno())) != ident[p]:
+                    moved.append(fn)
+            if moved:
+                raise io.InputError("prep directory %s (hapdc <= 0.7.8, no checksums) changed while `ms` was reading "
+                                    "it: %s no longer the file%s read at the start, so the trait names in "
+                                    "meta.json and the data cannot be shown to come from one prep run.%s Rerun "
+                                    "`ms` when no prep is writing this directory (a prep by hapdc >= 0.7.9 also "
+                                    "adds the checksums that make this check unnecessary)"
+                                    % (data, ", ".join(moved), " is" if len(moved) == 1 else "s are",
+                                       _prep_lock_note(data)))
         for v in pins.values():
             v.pop("mtime", None)
         return meta_j, arrays, pins
     finally:
         for f in handles.values():
             f.close()
+        mf.close()
 
 
 def _memmap_npy(f):

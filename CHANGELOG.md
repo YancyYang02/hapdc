@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.7.11
+- **A directory written by hapdc 0.7.8 or earlier, re-prepped in place while
+  `ms` reads it, no longer gives mislabelled results.** Such a `meta.json` has
+  no file checksums, so in 0.7.10 nothing tied the data files to the
+  `meta.json` that `ms` had read: a `prep` that replaced the directory between
+  the two reads made `ms` scan the new phenotypes under the old trait names
+  (reproduced on Linux and Windows). `ms` now keeps `meta.json` open until
+  every data file is loaded and, for a directory without checksums, requires
+  each path to still be the same file (device, inode, size, modification
+  time) as the one it opened; otherwise it stops with an error. On Windows the
+  open `meta.json` also stops the `prep`, which leaves the directory as it was.
+  Directories written by 0.7.9 or later are unaffected (checksums already
+  guard them).
+- **A failed rollback keeps the previous files.** When a `prep` commit failed
+  and putting the previous files back also failed, 0.7.10 deleted the staging
+  directory that held them, and one branch reported the directory as
+  unchanged. The previous files are now moved into a `.prep-backup-*`
+  subdirectory, which is deleted only when every file is back in place. If
+  the restore is incomplete the backup is kept, `meta.json` is removed (or, if
+  that also fails, the error says so), and the error names the backup and the
+  files that were not restored. The "left as it was" message is given only
+  when every file was restored.
+- Tests: `tests/test_v0711_legacy_and_rollback.py` (9 tests; 6 fail on 0.7.10).
+
 ## 0.7.10
 - **`prep` rewriting a directory while `ms` reads it no longer reaches the
   scan.** In 0.7.9, `ms` checked the prep files against `meta.json` by path and
