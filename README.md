@@ -63,6 +63,13 @@ stops with exit code 1. Prep directories from hapdc 0.7.8 or earlier are read
 with a warning; rebuild them with `prep` into a new directory if a `prep` into
 the same directory ever failed (see `CHANGELOG.md`, 0.7.9).
 
+Do not run `prep` into a directory that a running `ms` is reading. From 0.7.10
+this is safe: `ms` hashes and loads each prep file from one open handle, so a
+scan uses exactly the files it checked; `prep` takes a lock (`.prep.lock`) so
+two preps cannot write one directory at once, and puts the previous files back
+if it cannot replace them all. If a killed `prep` leaves `.prep.lock` behind,
+delete it once no `prep` is running.
+
 Exit codes: 0 completed; 1 input error (for example a repeated or ambiguous
 sample identifier); 2 the trait could not be analysed (constant phenotype, too
 few samples, a non-finite statistic). On exit code 2 `ms` writes

@@ -1,5 +1,35 @@
 # Changelog
 
+## 0.7.10
+- **`prep` rewriting a directory while `ms` reads it no longer reaches the
+  scan.** In 0.7.9, `ms` checked the prep files against `meta.json` by path and
+  then opened them by path again to load them; the fingerprint and the
+  `summary.json` provenance hashed them by path a third time after the scan. A
+  `prep` that replaced the directory between the check and the load made `ms`
+  exit 0 with the earlier trait name on the new data. On the toy example (new
+  VCF sample order, permuted and renamed phenotypes), the raced `ms` wrote
+  `y.summary.json`, its anchor p-values and its `prep_md5` fingerprint
+  differed from the clean run, and `meta.json` on disk then named the traits
+  `y_new`, `z_new`. `ms` now reads `meta.json` once and opens each data file
+  once, hashing and loading it from that handle (`hap.npy` is memory-mapped
+  from it); the fingerprint and provenance use those hashes. A replacement
+  before a file is opened makes its checksum disagree with `meta.json` and
+  `ms` stops; one after it is opened does not reach this run, whose results
+  and records then describe the earlier prep exactly. Workers started with
+  `--jobs` inherit the same mapping.
+- `prep` holds an exclusive lock file (`.prep.lock`) while it replaces the
+  files of a directory. A second `prep` into a locked directory stops with an
+  error before writing anything; `ms` names the lock when it finds `meta.json`
+  missing. A lock left by a killed `prep` must be deleted by hand.
+- `prep` moves the old files aside before moving the new ones in, and puts
+  the old files back if either step fails. On Windows, where a file that a
+  running `ms` has open cannot be renamed, 0.7.9 had by then already removed
+  `meta.json` and replaced `eig.npz`, so the earlier prep was lost and the
+  running `ms` stopped with an uncaught `FileNotFoundError`; 0.7.10 refuses the
+  `prep` and leaves the directory as it was. Only if the restore itself fails
+  is the directory left without `meta.json`, which `ms` refuses.
+- Anchor tables on a clean prep are unchanged from 0.7.9.
+
 ## 0.7.9
 - **A failed `prep` rerun no longer leaves a mixed prep directory.** Up to
   0.7.8, `prep` wrote `eig.npz`, `K_keep.npy` and `hap.npy` before it read the

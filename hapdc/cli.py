@@ -29,8 +29,22 @@ def _sha256(path, bs=1 << 22):
 _MD5_CACHE = {}
 
 
+# Hashes of the prep files exactly as `ms` read them (0.7.10). While `ms` runs,
+# the fingerprint and summary.json provenance use these instead of re-reading
+# the files by path, so a prep that rewrites the directory during the scan
+# cannot make the record describe files the scan never used.
+_PINNED = {}
+
+
+def _pin_key(path):
+    return os.path.normcase(os.path.realpath(os.path.abspath(path)))
+
+
 def _md5(path, bs=1 << 22):
     import hashlib
+    pk = _pin_key(path)
+    if pk in _PINNED:
+        return _PINNED[pk]["md5"]
     st = os.stat(path)
     ck = (os.path.realpath(path), st.st_size, st.st_mtime_ns)
     if ck in _MD5_CACHE:
@@ -55,8 +69,10 @@ def _input_key(path, md5):
 
 def _input_record(path, role=None):
     md5 = _md5(path)
-    rec = dict(path=os.path.realpath(os.path.abspath(path)), bytes=os.path.getsize(path),
-               md5=md5, sha256=_sha256(path))
+    pin = _PINNED.get(_pin_key(path))
+    rec = dict(path=os.path.realpath(os.path.abspath(path)),
+               bytes=(pin["bytes"] if pin else os.path.getsize(path)),
+               md5=md5, sha256=(pin["sha256"] if pin else _sha256(path)))
     if role:
         rec["role"] = role
     return _input_key(path, md5), rec
@@ -75,7 +91,7 @@ def _provenance(a, files, roles=None):
     roles = list(roles) if roles is not None else [None] * len(files)
     inputs = {}
     for f, ro in zip(files, roles):
-        if not f or not os.path.exists(f):
+        if not f or (not os.path.exists(f) and _pin_key(f) not in _PINNED):
             continue
         k, rec = _input_record(f, ro)
         if k in inputs:
@@ -123,6 +139,49 @@ def _prep_commit(out, writers, meta_d):
     import tempfile
     import shutil
     os.makedirs(out, exist_ok=True)
+    lock = _prep_lock(out)
+    try:
+        _prep_commit_locked(out, writers, meta_d)
+    finally:
+        _prep_unlock(lock)
+
+
+PREP_LOCK = ".prep.lock"
+
+
+def _prep_lock(out):
+    """Exclusive lock on a prep directory while prep replaces its files (0.7.10).
+    A second prep into the same directory stops instead of interleaving its
+    files with the first; `ms` reports the lock when it finds meta.json absent."""
+    import socket
+    import time
+    p = os.path.join(out, PREP_LOCK)
+    try:
+        fd = os.open(p, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    except FileExistsError:
+        try:
+            who = open(p).read().strip()
+        except OSError:
+            who = "?"
+        raise io.InputError("prep: %s is being written by another prep (lock %s: %s); nothing was written. "
+                            "Wait for it to finish, or write to a new directory. If no prep is running (a "
+                            "killed run), delete the lock file" % (out, p, who))
+    with os.fdopen(fd, "w") as f:
+        f.write("pid=%d host=%s started=%s\n" % (os.getpid(), socket.gethostname(),
+                                                   time.strftime("%Y-%m-%dT%H:%M:%S")))
+    return p
+
+
+def _prep_unlock(p):
+    try:
+        os.remove(p)
+    except OSError:
+        pass
+
+
+def _prep_commit_locked(out, writers, meta_d):
+    import tempfile
+    import shutil
     stage = tempfile.mkdtemp(prefix=".prep-staging-", dir=out)
     try:
         files = {}
@@ -135,54 +194,181 @@ def _prep_commit(out, writers, meta_d):
         meta_d = dict(meta_d, files=files)
         with open(os.path.join(stage, "meta.json"), "w") as f:
             json.dump(meta_d, f, indent=1)
-        old_meta = os.path.join(out, "meta.json")
-        if os.path.exists(old_meta):
-            os.remove(old_meta)
-        for _, fn in PREP_DATA:
-            os.replace(os.path.join(stage, fn), os.path.join(out, fn))
-        os.replace(os.path.join(stage, "meta.json"), old_meta)
+        # Move the old files aside first (meta.json first), and put them back
+        # if any of them cannot be moved: on Windows a file that a running
+        # `ms` has memory-mapped cannot be renamed, and the directory must then
+        # stay as it was rather than half replaced.
+        old = os.path.join(stage, "old")
+        os.mkdir(old)
+        moved = []
+        try:
+            for fn in ["meta.json"] + [fn for _, fn in PREP_DATA]:
+                src = os.path.join(out, fn)
+                if os.path.exists(src):
+                    os.replace(src, os.path.join(old, fn))
+                    moved.append(fn)
+        except OSError as e:
+            for fn in reversed(moved):
+                try:
+                    os.replace(os.path.join(old, fn), os.path.join(out, fn))
+                except OSError:
+                    pass
+            raise io.InputError("prep: cannot replace the files in %s (%s; is `hapdc ms` reading this directory?). "
+                                "The directory was left as it was; nothing was written. Write to a new directory, "
+                                "or rerun when that scan has finished" % (out, e))
+        placed = []
+        try:
+            for fn in [fn for _, fn in PREP_DATA] + ["meta.json"]:
+                os.replace(os.path.join(stage, fn), os.path.join(out, fn))
+                placed.append(fn)
+        except OSError as e:
+            # put the previous prep back; meta.json goes last, so a directory
+            # that cannot be fully restored has no meta.json and `ms` refuses it
+            lost = []
+            for fn in reversed(placed):
+                try:
+                    os.remove(os.path.join(out, fn))
+                except OSError:
+                    pass
+            for fn in [f for f in moved if f != "meta.json"] + [f for f in moved if f == "meta.json"]:
+                try:
+                    os.replace(os.path.join(old, fn), os.path.join(out, fn))
+                except OSError:
+                    lost.append(fn)
+            if lost and "meta.json" in moved and "meta.json" not in lost:
+                try:
+                    os.remove(os.path.join(out, "meta.json"))
+                except OSError:
+                    pass
+            raise io.InputError("prep: replacing the files in %s failed (%s); %s" % (
+                out, e, "the previous prep directory was restored unchanged" if not lost else
+                "the previous files could not all be restored (%s), so meta.json was removed and `hapdc ms` will "
+                "refuse this directory; rerun prep" % ", ".join(lost)))
     finally:
         shutil.rmtree(stage, ignore_errors=True)
 
 
+def _race_point(stage, data):
+    """No-op. Tests replace it to run a second command at a fixed point while
+    `ms` reads a prep directory ("meta": meta.json read, data files not yet
+    opened; "opened": every data file open and hashed; "loaded": arrays in
+    memory, handles closed)."""
+
+
+def _prep_lock_note(data):
+    p = os.path.join(data, PREP_LOCK)
+    if os.path.exists(p):
+        try:
+            who = open(p).read().strip()
+        except OSError:
+            who = "?"
+        return " A prep is writing this directory right now (lock %s: %s)." % (p, who)
+    return ""
+
+
+def _snapshot_prep(data, load=True):
+    """Read one consistent prep directory (0.7.10).
+
+    meta.json is read once; every data file is opened once, hashed from that
+    open handle and, with load=True, loaded from the same handle (hap.npy is
+    memory-mapped from it). The arrays used by the scan are therefore exactly
+    the bytes whose checksums were compared with meta.json, even if another
+    prep replaces the directory contents while `ms` is reading or running: a
+    replacement before a file is opened makes its checksum disagree and `ms`
+    stops; one after it is opened does not reach this run.
+    Returns (meta, arrays, pins); pins maps each file to md5/sha256/bytes."""
+    import hashlib
+    mp = os.path.join(data, "meta.json")
+    try:
+        with open(mp, "rb") as f:
+            mb = f.read()
+    except FileNotFoundError:
+        raise io.InputError("%s is not a complete prep directory: meta.json is missing (an interrupted or "
+                            "failed `hapdc prep`?).%s Rerun prep, preferably into a new directory"
+                            % (data, _prep_lock_note(data)))
+    meta_j = json.loads(mb.decode("utf8"))
+    pins = {mp: dict(md5=hashlib.md5(mb).hexdigest(), sha256=hashlib.sha256(mb).hexdigest(), bytes=len(mb))}
+    _race_point("meta", data)
+    rec = meta_j.get("files")
+    handles, bad = {}, []
+    try:
+        for _, fn in PREP_DATA:
+            p = os.path.join(data, fn)
+            try:
+                f = open(p, "rb")
+            except FileNotFoundError:
+                bad.append("%s missing" % fn)
+                continue
+            handles[fn] = f
+            h5, h2, nb = hashlib.md5(), hashlib.sha256(), 0
+            for b in iter(lambda: f.read(1 << 22), b""):
+                h5.update(b); h2.update(b); nb += len(b)
+            f.seek(0)
+            pins[p] = dict(md5=h5.hexdigest(), sha256=h2.hexdigest(), bytes=nb, mtime=os.fstat(f.fileno()).st_mtime)
+            if rec and fn in rec and (nb != rec[fn]["bytes"] or pins[p]["md5"] != rec[fn]["md5"]):
+                bad.append("%s differs from the file this prep wrote" % fn)
+        _race_point("opened", data)
+        if rec:
+            if bad:
+                raise io.InputError("prep directory %s is inconsistent: %s. Its files do not come from one prep "
+                                    "run (a later prep into the same directory failed part-way, or is rewriting "
+                                    "it now).%s Rerun prep into a new directory"
+                                    % (data, "; ".join(bad), _prep_lock_note(data)))
+        else:
+            # hapdc <= 0.7.8 wrote eig.npz, K_keep.npy and hap.npy first and
+            # meta.json last, so in a directory from one run none of the three is
+            # newer than meta.json. A later prep that failed after its genotype
+            # step leaves them newer: that is the mixed state, refused here.
+            mt = os.path.getmtime(mp)
+            newer = [fn for fn in ("eig.npz", "K_keep.npy", "hap.npy")
+                     if os.path.join(data, fn) in pins and pins[os.path.join(data, fn)]["mtime"] > mt + 2]
+            if newer:
+                raise io.InputError("prep directory %s (hapdc <= 0.7.8) is inconsistent: %s newer than meta.json, "
+                                    "so a later prep into this directory failed after replacing the genotype files "
+                                    "and the phenotypes and metadata are from an earlier run. Rerun prep into a new "
+                                    "directory" % (data, ", ".join(newer)))
+            print("warning: prep directory %s was written by hapdc <= 0.7.8 and records no file checksums; only "
+                  "file times and shapes can be checked. If prep was ever rerun into this directory, rebuild it"
+                  % data, file=sys.stderr, flush=True)
+        arrays = None
+        if load:
+            need = ("hap.npy", "traits.npy", "K_keep.npy", "keep.npy", "markers.json")
+            miss = [fn for fn in need if fn not in handles]
+            if miss:
+                raise io.InputError("prep directory %s is incomplete: %s missing.%s Rerun prep into a new directory"
+                                    % (data, ", ".join(miss), _prep_lock_note(data)))
+            arrays = dict(Hall=_memmap_npy(handles["hap.npy"]),
+                          Y=np.load(handles["traits.npy"]),
+                          K=np.load(handles["K_keep.npy"]).astype(float),
+                          keep_rows=np.load(handles["keep.npy"]),
+                          markers=[tuple(x) for x in json.loads(handles["markers.json"].read().decode("utf8"))[0]])
+        for v in pins.values():
+            v.pop("mtime", None)
+        return meta_j, arrays, pins
+    finally:
+        for f in handles.values():
+            f.close()
+
+
+def _memmap_npy(f):
+    """Memory-map an .npy file from an open handle (the mapping keeps the bytes
+    of that handle, not whatever later sits at the same path)."""
+    f.seek(0)
+    ver = np.lib.format.read_magic(f)
+    rd = np.lib.format.read_array_header_1_0 if ver == (1, 0) else np.lib.format.read_array_header_2_0
+    shape, fortran, dtype = rd(f)
+    off = f.tell()
+    if dtype.hasobject:
+        raise io.InputError("hap.npy holds Python objects; not a hapdc prep file")
+    if int(np.prod(shape)) == 0:
+        return np.empty(shape, dtype=dtype, order="F" if fortran else "C")
+    return np.memmap(f, dtype=dtype, mode="r", offset=off, shape=shape, order="F" if fortran else "C")
+
+
 def _check_prep_dir(data):
     """Refuse a prep directory that is incomplete or whose files do not belong
-    together. Returns the parsed meta.json."""
-    mp = os.path.join(data, "meta.json")
-    if not os.path.isfile(mp):
-        raise io.InputError("%s is not a complete prep directory: meta.json is missing (an interrupted or "
-                            "failed `hapdc prep`?). Rerun prep, preferably into a new directory" % data)
-    meta_j = json.load(open(mp))
-    rec = meta_j.get("files")
-    if rec:
-        bad = []
-        for fn, r in rec.items():
-            p = os.path.join(data, fn)
-            if not os.path.isfile(p):
-                bad.append("%s missing" % fn)
-            elif os.path.getsize(p) != r["bytes"] or _md5(p) != r["md5"]:
-                bad.append("%s differs from the file this prep wrote" % fn)
-        if bad:
-            raise io.InputError("prep directory %s is inconsistent: %s. Its files do not come from one prep run "
-                                "(for example a later prep into the same directory failed part-way). Rerun prep "
-                                "into a new directory" % (data, "; ".join(bad)))
-    else:
-        # hapdc <= 0.7.8 wrote eig.npz, K_keep.npy and hap.npy first and
-        # meta.json last, so in a directory from one run none of the three is
-        # newer than meta.json. A later prep that failed after its genotype
-        # step leaves them newer: that is the mixed state, refused here.
-        mt = os.path.getmtime(mp)
-        newer = [fn for fn in ("eig.npz", "K_keep.npy", "hap.npy")
-                 if os.path.isfile(os.path.join(data, fn)) and os.path.getmtime(os.path.join(data, fn)) > mt + 2]
-        if newer:
-            raise io.InputError("prep directory %s (hapdc <= 0.7.8) is inconsistent: %s newer than meta.json, "
-                                "so a later prep into this directory failed after replacing the genotype files "
-                                "and the phenotypes and metadata are from an earlier run. Rerun prep into a new "
-                                "directory" % (data, ", ".join(newer)))
-        print("warning: prep directory %s was written by hapdc <= 0.7.8 and records no file checksums; only "
-              "file times and shapes can be checked. If prep was ever rerun into this directory, rebuild it"
-              % data, file=sys.stderr, flush=True)
-    return meta_j
+    together. Returns the parsed meta.json (checks only; `ms` uses _snapshot_prep)."""
+    return _snapshot_prep(data, load=False)[0]
 
 
 def _check_prep_shapes(data, meta_j, Hall, Y, K, keep_rows, markers):
@@ -621,14 +807,20 @@ def _cmd_ms(a):
     from . import ms as M
     import time
     out = _mkout(a.out)
-    meta_j = _check_prep_dir(a.data)
+    meta_j, arr, pins = _snapshot_prep(a.data)
+    _PINNED.clear()
+    _PINNED.update({_pin_key(p): v for p, v in pins.items()})
+    try:
+        _race_point("loaded", a.data)
+        return _cmd_ms_run(a, out, meta_j, arr, M, time)
+    finally:
+        _PINNED.clear()
+
+
+def _cmd_ms_run(a, out, meta_j, arr, M, time):
     ids = meta_j["ids"]
     io.check_unique(ids, "prep %s" % os.path.join(a.data, "meta.json"))
-    Hall = np.load(os.path.join(a.data, "hap.npy"), mmap_mode="r")
-    Y = np.load(os.path.join(a.data, "traits.npy"))
-    K = np.load(os.path.join(a.data, "K_keep.npy")).astype(float)
-    keep_rows = np.load(os.path.join(a.data, "keep.npy"))
-    markers = [tuple(x) for x in json.load(open(os.path.join(a.data, "markers.json")))[0]]
+    Hall, Y, K, keep_rows, markers = arr["Hall"], arr["Y"], arr["K"], arr["keep_rows"], arr["markers"]
     _check_prep_shapes(a.data, meta_j, Hall, Y, K, keep_rows, markers)
     y = np.asarray(Y[:, a.trait], float)
     C = None

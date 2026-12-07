@@ -136,24 +136,41 @@ def test_ms_refuses_a_directory_without_meta(tmp_path):
         cli._check_prep_dir(d)
 
 
-def test_interrupted_commit_leaves_a_directory_ms_refuses(tmp_path, monkeypatch):
+@pytest.mark.parametrize("phase", ["aside", "place", "place_norestore"])
+def test_interrupted_commit_leaves_a_directory_ms_refuses(tmp_path, monkeypatch, phase):
+    # 0.7.10: a crash while the old files are moved aside, or while the new
+    # ones are moved in, restores the previous prep; only if that restore also
+    # fails is the directory left without meta.json, which `ms` refuses.
     vcf, ph, d = _prep(tmp_path)
+    old = _digest(d)
     vb = _shuffled_vcf(vcf, str(tmp_path / "b.vcf"))
-    real, calls = os.replace, []
+    real, n = os.replace, {"place": 0}
 
     def flaky(src, dst):
-        calls.append(dst)
-        if len(calls) == 3:
-            raise OSError("simulated crash during commit")
+        into_old = os.path.basename(os.path.dirname(dst)) == "old"
+        from_old = os.path.basename(os.path.dirname(src)) == "old"
+        staged = ".prep-staging-" in src and not from_old and not into_old
+        if phase == "aside" and into_old and os.path.basename(src) == "hap.npy":
+            raise OSError("simulated crash moving old files aside")
+        if phase.startswith("place") and staged:
+            n["place"] += 1
+            if n["place"] == 3:
+                raise OSError("simulated crash moving new files in")
+        if phase == "place_norestore" and from_old and os.path.basename(dst) == "hap.npy":
+            raise OSError("simulated crash restoring")
         return real(src, dst)
     monkeypatch.setattr(os, "replace", flaky)
-    with pytest.raises(OSError):
-        cli.main(["prep", vb, "auto", ph, d])
+    assert cli.main(["prep", vb, "auto", ph, d]) != 0
     monkeypatch.setattr(os, "replace", real)
-    assert not os.path.exists(os.path.join(d, "meta.json"))
     assert not [x for x in os.listdir(d) if x.startswith(".prep-staging-")]
-    with pytest.raises(io.InputError, match="meta.json is missing"):
-        cli._check_prep_dir(d)
+    assert not os.path.exists(os.path.join(d, cli.PREP_LOCK))
+    if phase == "place_norestore":
+        assert not os.path.exists(os.path.join(d, "meta.json"))
+        with pytest.raises(io.InputError, match="meta.json is missing"):
+            cli._check_prep_dir(d)
+    else:
+        assert _digest(d) == old
+        assert _ms(d, tmp_path / "ms") == 0
 
 
 def test_legacy_mixed_directory_is_refused_and_clean_one_runs(tmp_path):
