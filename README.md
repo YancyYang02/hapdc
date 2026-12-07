@@ -55,6 +55,14 @@ the same result as `--jobs 1` (parallel mode uses `fork`, so Linux or macOS).
 `--chrom 1,2` restricts the scan; `1` and `chr1` name the same chromosome, and
 a name not present in the data stops the run.
 
+`prep` checks all inputs before it writes anything and writes `meta.json` last,
+with the checksum of every file in the directory; a `prep` that fails leaves an
+existing directory unchanged. `ms` refuses a prep directory whose files do not
+match `meta.json`. A `prep` in which no phenotype sample matches a VCF sample
+stops with exit code 1. Prep directories from hapdc 0.7.8 or earlier are read
+with a warning; rebuild them with `prep` into a new directory if a `prep` into
+the same directory ever failed (see `CHANGELOG.md`, 0.7.9).
+
 Exit codes: 0 completed; 1 input error (for example a repeated or ambiguous
 sample identifier); 2 the trait could not be analysed (constant phenotype, too
 few samples, a non-finite statistic). On exit code 2 `ms` writes

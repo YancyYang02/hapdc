@@ -90,13 +90,136 @@ def _provenance(a, files, roles=None):
                 inputs=inputs, n_inputs=len(inputs))
 
 
+# ---------------------------------------------------------------- prep directory integrity (0.7.9)
+# A prep directory is one consistent set of files. 0.7.8 and earlier wrote the
+# genotype, GRM and eigen files before the phenotypes were read, so a rerun
+# into the same directory that failed on its phenotype file left new genotypes
+# next to old phenotypes and an old meta.json, and `ms` then ran on the mixture.
+# prep now (1) checks every input before reading, (2) builds everything in
+# memory, (3) writes into a staging directory, (4) removes the old meta.json,
+# moves the data files in and writes meta.json last. meta.json records the MD5
+# of every data file; `ms` refuses a directory whose files do not match it.
+PREP_DATA = (("eig", "eig.npz"), ("K", "K_keep.npy"), ("hap", "hap.npy"), ("traits", "traits.npy"),
+             ("keep", "keep.npy"), ("markers", "markers.json"))
+
+
+def _prep_check_inputs(a):
+    miss = []
+    if not os.path.isfile(a.vcf):
+        miss.append("VCF %s" % a.vcf)
+    if a.grm != "auto":
+        miss += ["GRM file %s" % (a.grm + x) for x in (".grm.id", ".grm.bin") if not os.path.isfile(a.grm + x)]
+    miss += ["phenotype file %s" % p for p in a.pheno.split(",") if not os.path.isfile(p)]
+    if miss:
+        raise io.InputError("prep: input not found: %s; nothing was written to %s" % ("; ".join(miss), a.out))
+    if os.path.exists(a.out) and not os.path.isdir(a.out):
+        raise io.InputError("prep: output %s exists and is not a directory" % a.out)
+
+
+def _prep_commit(out, writers, meta_d):
+    """Write every prep file into a staging directory inside `out`, then
+    replace the directory contents: old meta.json first (so an interrupted
+    commit leaves a directory `ms` refuses), data files next, meta.json last."""
+    import tempfile
+    import shutil
+    os.makedirs(out, exist_ok=True)
+    stage = tempfile.mkdtemp(prefix=".prep-staging-", dir=out)
+    try:
+        files = {}
+        for key, fn in PREP_DATA:
+            p = os.path.join(stage, fn)
+            writers[key](p)
+            if not os.path.isfile(p):
+                raise RuntimeError("prep: staging file %s was not written" % p)
+            files[fn] = dict(md5=_md5_raw(p), bytes=os.path.getsize(p))
+        meta_d = dict(meta_d, files=files)
+        with open(os.path.join(stage, "meta.json"), "w") as f:
+            json.dump(meta_d, f, indent=1)
+        old_meta = os.path.join(out, "meta.json")
+        if os.path.exists(old_meta):
+            os.remove(old_meta)
+        for _, fn in PREP_DATA:
+            os.replace(os.path.join(stage, fn), os.path.join(out, fn))
+        os.replace(os.path.join(stage, "meta.json"), old_meta)
+    finally:
+        shutil.rmtree(stage, ignore_errors=True)
+
+
+def _check_prep_dir(data):
+    """Refuse a prep directory that is incomplete or whose files do not belong
+    together. Returns the parsed meta.json."""
+    mp = os.path.join(data, "meta.json")
+    if not os.path.isfile(mp):
+        raise io.InputError("%s is not a complete prep directory: meta.json is missing (an interrupted or "
+                            "failed `hapdc prep`?). Rerun prep, preferably into a new directory" % data)
+    meta_j = json.load(open(mp))
+    rec = meta_j.get("files")
+    if rec:
+        bad = []
+        for fn, r in rec.items():
+            p = os.path.join(data, fn)
+            if not os.path.isfile(p):
+                bad.append("%s missing" % fn)
+            elif os.path.getsize(p) != r["bytes"] or _md5(p) != r["md5"]:
+                bad.append("%s differs from the file this prep wrote" % fn)
+        if bad:
+            raise io.InputError("prep directory %s is inconsistent: %s. Its files do not come from one prep run "
+                                "(for example a later prep into the same directory failed part-way). Rerun prep "
+                                "into a new directory" % (data, "; ".join(bad)))
+    else:
+        # hapdc <= 0.7.8 wrote eig.npz, K_keep.npy and hap.npy first and
+        # meta.json last, so in a directory from one run none of the three is
+        # newer than meta.json. A later prep that failed after its genotype
+        # step leaves them newer: that is the mixed state, refused here.
+        mt = os.path.getmtime(mp)
+        newer = [fn for fn in ("eig.npz", "K_keep.npy", "hap.npy")
+                 if os.path.isfile(os.path.join(data, fn)) and os.path.getmtime(os.path.join(data, fn)) > mt + 2]
+        if newer:
+            raise io.InputError("prep directory %s (hapdc <= 0.7.8) is inconsistent: %s newer than meta.json, "
+                                "so a later prep into this directory failed after replacing the genotype files "
+                                "and the phenotypes and metadata are from an earlier run. Rerun prep into a new "
+                                "directory" % (data, ", ".join(newer)))
+        print("warning: prep directory %s was written by hapdc <= 0.7.8 and records no file checksums; only "
+              "file times and shapes can be checked. If prep was ever rerun into this directory, rebuild it"
+              % data, file=sys.stderr, flush=True)
+    return meta_j
+
+
+def _check_prep_shapes(data, meta_j, Hall, Y, K, keep_rows, markers):
+    n, ng = len(meta_j["ids"]), K.shape[0]
+    probs = []
+    if K.ndim != 2 or K.shape[0] != K.shape[1]:
+        probs.append("K_keep.npy is not square %s" % (K.shape,))
+    if Hall.shape[0] != 2 * ng:
+        probs.append("hap.npy has %d haplotype rows, K_keep.npy %d samples" % (Hall.shape[0], ng))
+    if "n_grm" in meta_j and meta_j["n_grm"] != ng:
+        probs.append("meta.json n_grm %d, K_keep.npy %d samples" % (meta_j["n_grm"], ng))
+    if Y.shape[0] != n or len(keep_rows) != n or meta_j.get("n", n) != n:
+        probs.append("traits.npy %d rows, keep.npy %d, meta.json %d samples" % (Y.shape[0], len(keep_rows), n))
+    if len(keep_rows) and (keep_rows.min() < 0 or keep_rows.max() >= ng):
+        probs.append("keep.npy indexes outside the %d GRM samples" % ng)
+    if len(markers) != Hall.shape[1] or meta_j.get("m", len(markers)) != len(markers):
+        probs.append("markers.json %d markers, hap.npy %d, meta.json %s"
+                     % (len(markers), Hall.shape[1], meta_j.get("m")))
+    if Y.ndim != 2 or Y.shape[1] != len(meta_j.get("traits", [])):
+        probs.append("traits.npy has %s columns, meta.json lists %d traits"
+                     % (Y.shape[1] if Y.ndim == 2 else "?", len(meta_j.get("traits", []))))
+    if n == 0:
+        probs.append("no sample with a phenotype")
+    if probs:
+        raise io.InputError("prep directory %s is inconsistent: %s. Rerun prep into a new directory"
+                            % (data, "; ".join(probs)))
+
+
 # ---------------------------------------------------------------- prep
 def cmd_prep(a):
     if a.grm_thin < 1:
         raise SystemExit("--grm-thin must be >= 1 (got %d)" % a.grm_thin)
     if a.nmax is not None and a.nmax < 1:
         raise SystemExit("--nmax must be >= 1 (got %d)" % a.nmax)
-    _mkout(a.out)
+    # 0.7.9: every input is checked before anything is read or written, so a
+    # failed prep never touches an existing output directory.
+    _prep_check_inputs(a)
     ids, H, meta, dropped = io.read_vcf(a.vcf, a.nmax,
                                         unphased="skip" if getattr(a, "skip_unphased", False) else "error")
     if a.grm == "auto":
@@ -136,9 +259,6 @@ def cmd_prep(a):
                             % (a.grm, len(keep_ids), S.min(), neg_tol))
     grm_min_eig = float(S.min())
     S = np.clip(S, 1e-6, None)
-    np.savez(os.path.join(a.out, "eig.npz"), S=S, U=U)
-    np.save(os.path.join(a.out, "K_keep.npy"), K.astype(np.float32))
-    np.save(os.path.join(a.out, "hap.npy"), H.astype(np.int8))
     miss_codes = tuple(float(x) for x in str(a.miss).split(","))
     Y = []
     names = []
@@ -152,14 +272,28 @@ def cmd_prep(a):
         raise SystemExit("duplicate trait names across phenotype files: %s" % names)
     print("markers dropped while reading the VCF: %s" % dropped, flush=True)
     ok = np.isfinite(Y).any(1)
-    np.save(os.path.join(a.out, "traits.npy"), Y[ok])
-    np.save(os.path.join(a.out, "keep.npy"), np.where(ok)[0])
-    json.dump(dict(ids=[keep_ids[i] for i in np.where(ok)[0]], traits=names,
-                   n=int(ok.sum()), m=int(m), dropped=dropped, sample_id_mode=id_mode, grm_min_eigenvalue=grm_min_eig,
-                   unphased_policy="skip" if getattr(a, "skip_unphased", False) else "error",
-                   vcf=os.path.abspath(a.vcf), grm=os.path.abspath(a.grm)),
-              open(os.path.join(a.out, "meta.json"), "w"), indent=1)
-    json.dump([[list(x) for x in meta]], open(os.path.join(a.out, "markers.json"), "w"))
+    if not ok.any():
+        raise io.InputError(
+            "no sample has a non-missing phenotype: 0 of the %d VCF/GRM samples have a value in %s "
+            "(sample_id_mode %s; first VCF samples: %s). Check that the phenotype IID column uses the "
+            "VCF sample names; nothing was written to %s"
+            % (n, a.pheno, id_mode, ", ".join(map(str, keep_ids[:3])), a.out))
+    for t_, nm_ in enumerate(names):
+        nt_ = int(np.isfinite(Y[:, t_]).sum())
+        if nt_ == 0:
+            print("warning: trait %s has no non-missing value on the %d matched samples" % (nm_, n), flush=True)
+    meta_d = dict(ids=[keep_ids[i] for i in np.where(ok)[0]], traits=names,
+                  n=int(ok.sum()), m=int(m), n_grm=int(n), dropped=dropped, sample_id_mode=id_mode,
+                  grm_min_eigenvalue=grm_min_eig,
+                  unphased_policy="skip" if getattr(a, "skip_unphased", False) else "error",
+                  vcf=os.path.abspath(a.vcf), grm=os.path.abspath(a.grm), hapdc_version=_version())
+    _prep_commit(a.out, dict(
+        eig=lambda p: np.savez(p, S=S, U=U),
+        K=lambda p: np.save(p, K.astype(np.float32)),
+        hap=lambda p: np.save(p, H.astype(np.int8)),
+        traits=lambda p: np.save(p, Y[ok]),
+        keep=lambda p: np.save(p, np.where(ok)[0]),
+        markers=lambda p: json.dump([[list(x) for x in meta]], open(p, "w"))), meta_d)
     print("prep done: n=%d m=%d traits=%s" % (ok.sum(), m, names))
     return 0
 
@@ -487,7 +621,7 @@ def _cmd_ms(a):
     from . import ms as M
     import time
     out = _mkout(a.out)
-    meta_j = json.load(open(os.path.join(a.data, "meta.json")))
+    meta_j = _check_prep_dir(a.data)
     ids = meta_j["ids"]
     io.check_unique(ids, "prep %s" % os.path.join(a.data, "meta.json"))
     Hall = np.load(os.path.join(a.data, "hap.npy"), mmap_mode="r")
@@ -495,6 +629,7 @@ def _cmd_ms(a):
     K = np.load(os.path.join(a.data, "K_keep.npy")).astype(float)
     keep_rows = np.load(os.path.join(a.data, "keep.npy"))
     markers = [tuple(x) for x in json.load(open(os.path.join(a.data, "markers.json")))[0]]
+    _check_prep_shapes(a.data, meta_j, Hall, Y, K, keep_rows, markers)
     y = np.asarray(Y[:, a.trait], float)
     C = None
     cnames = []

@@ -702,6 +702,19 @@ def test_w02_prep_with_ambiguous_grm_exits_nonzero():
         assert np.allclose(Kk[np.ix_(keep, keep)], Kr.astype("<f4")[np.ix_(gix, gix)], atol=1e-6)
 
 
+def _reseal(prep):
+    """0.7.9: `ms` refuses prep files that differ from the checksums prep
+    recorded in meta.json. These tests replace K_keep.npy, eig.npz or
+    traits.npy on purpose, so they re-record the checksums afterwards."""
+    from hapdc import cli as C
+    mp = os.path.join(prep, "meta.json")
+    meta = json.load(open(mp))
+    for fn in meta.get("files", {}):
+        p = os.path.join(prep, fn)
+        meta["files"][fn] = dict(md5=C._md5_raw(p), bytes=os.path.getsize(p))
+    json.dump(meta, open(mp, "w"), indent=1)
+
+
 def _ms_fixture(d, n=50, m=8, seed=723):
     """prep with an identity GRM, as in the reviewer's cli_checks.py."""
     rng = np.random.default_rng(seed)
@@ -715,6 +728,7 @@ def _ms_fixture(d, n=50, m=8, seed=723):
     _cli("prep", os.path.join(d, "g.vcf.gz"), "auto", os.path.join(d, "p.txt"), prep, "--grm-thin", "1")
     np.save(os.path.join(prep, "K_keep.npy"), np.eye(n, dtype=np.float32))
     np.savez(os.path.join(prep, "eig.npz"), S=np.ones(n), U=np.eye(n))
+    _reseal(prep)
     return prep, H, n, m, rng
 
 
@@ -739,6 +753,7 @@ def test_w03_full_precision_table_and_merge_agree_at_threshold():
                 l_, h_ = (a_, h_) if ev(a_) > target else (l_, a_)
             a_ = (l_ + h_) / 2
             np.save(os.path.join(prep, "traits.npy"), (y0 + a_ * causal)[:, None])
+            _reseal(prep)
             run = os.path.join(d, "run%d" % want)
             _cli("ms", prep, run, "0", "--transform", "none")
             tab = os.path.join(run, "p.anchors.tsv")
@@ -780,6 +795,7 @@ def test_w05_constant_trait_fails_with_status_and_exit_code():
         prep, H, n, m, rng = _ms_fixture(d)
         for v in (0.0, 1.0, 10.0):
             np.save(os.path.join(prep, "traits.npy"), np.full((n, 1), v))
+            _reseal(prep)
             out = os.path.join(d, "c%g" % v)
             r = _cli_raw("ms", prep, out, "0")
             assert r.returncode == 2 and "no variation" in r.stderr, (r.returncode, r.stderr[-400:])
@@ -788,14 +804,17 @@ def test_w05_constant_trait_fails_with_status_and_exit_code():
             assert not os.path.exists(os.path.join(out, "p.anchors.tsv"))
         # merge refuses a FAILED shard sitting next to a stale table
         np.save(os.path.join(prep, "traits.npy"), rng.normal(size=(n, 1)))
+        _reseal(prep)
         out = os.path.join(d, "c1")
         _cli("ms", prep, out, "0")
         np.save(os.path.join(prep, "traits.npy"), np.ones((n, 1)))
+        _reseal(prep)
         assert _cli_raw("ms", prep, out, "0").returncode == 2
         assert not os.path.exists(os.path.join(out, "p.anchors.tsv")) and os.path.exists(os.path.join(out, "p.anchors.tsv.stale"))
         # one trait missing for everybody except two samples: no residual df
         y = np.full((n, 1), np.nan); y[:2, 0] = (1.0, 2.0)
         np.save(os.path.join(prep, "traits.npy"), y)
+        _reseal(prep)
         r = _cli_raw("ms", prep, os.path.join(d, "few"), "0")
         assert r.returncode == 2, r.stderr[-400:]
 

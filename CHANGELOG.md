@@ -1,5 +1,40 @@
 # Changelog
 
+## 0.7.9
+- **A failed `prep` rerun no longer leaves a mixed prep directory.** Up to
+  0.7.8, `prep` wrote `eig.npz`, `K_keep.npy` and `hap.npy` before it read the
+  phenotype files, and `traits.npy`, `keep.npy`, `markers.json` and `meta.json`
+  only afterwards. Rerunning `prep` into a directory that already held a
+  result, with a new VCF and a phenotype file that was missing or invalid,
+  stopped with an error but left the new genotypes and GRM beside the old
+  phenotypes and `meta.json`. `ms` then completed on that mixture. On the toy
+  example (VCF sample order shuffled, phenotype path missing), all 31 anchor
+  p-values changed and the one Bonferroni-significant anchor was lost. `prep`
+  now checks that every input file exists before reading anything, builds all
+  outputs in memory, writes them into a staging directory, then removes the old
+  `meta.json`, moves the data files in and writes `meta.json` last. A failure
+  before the commit leaves the directory unchanged; an interruption during the
+  commit leaves a directory without `meta.json`, which `ms` refuses.
+- `meta.json` records the MD5 and size of every data file it was written with
+  (`files`), plus `n_grm` and `hapdc_version`. `ms` checks them before loading,
+  refuses a directory whose files do not match, and checks the shapes of all
+  prep arrays against each other and against `meta.json`.
+- Prep directories written by 0.7.8 and earlier carry no checksums. `ms` still
+  reads them, with a warning, but refuses one in which `eig.npz`, `K_keep.npy`
+  or `hap.npy` is more than 2 s newer than `meta.json`: a single old `prep`
+  writes those three first, so newer genotype files mean that a later rerun
+  failed after replacing them. Copying a directory without preserving file
+  times can defeat this check; rebuild such directories with 0.7.9 if in doubt.
+- **`prep` fails when no phenotype sample matches the genotypes.** 0.7.8
+  returned success and wrote a directory with `n=0`; the error appeared only at
+  `ms`. `prep` now stops with exit status 1, names the phenotype file, the
+  sample-ID mode and the first VCF sample names, and writes nothing. A trait
+  that is missing for every matched sample (while other traits are not) is
+  reported as a warning.
+- Tests: `tests/test_v079_prep_atomic.py` (9 regression tests; all fail on
+  0.7.8). `run_tests.py` supports the `monkeypatch` fixture. Tests that replace
+  prep files on purpose re-record the checksums (`_reseal`).
+
 ## 0.7.8
 - `MANIFEST.in` contained a single stray line (`x=1`) and nothing else, so the
   source distribution had no manifest rules at all: setuptools picked up tests
