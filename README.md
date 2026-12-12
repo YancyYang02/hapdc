@@ -2,11 +2,9 @@
 
 Multi-scale haplotype and diplotype scan for genome-wide association.
 
-Current release: **0.7.11**. Install that version; releases older than 0.7.9 are
-kept only for the record, because 0.7.9 and 0.7.10 fixed defects in how a
-`prep` directory is written and read, and 0.7.11 closed the last two gaps in
-those fixes. The version numbers quoted below ("0.7.8 or earlier", "since
-0.7.4") mark when a behaviour changed, not what to install.
+Current release: **0.7.12** ([releases](https://github.com/YancyYang02/hapdc/releases)).
+The version numbers quoted below mark when a behaviour changed, not what to
+install.
 
 Identifier alignment and implementation details are documented in
 [REPRODUCTION_DETAILS.md](REPRODUCTION_DETAILS.md).

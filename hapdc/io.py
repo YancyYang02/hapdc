@@ -65,6 +65,7 @@ def iter_vcf(path, chunk=1, unphased="error", nmax=None):
     nkept = 0
     keys = ("missing", "monomorphic", "multiallelic", "unphased", "nondiploid")
     G, mk = [], []
+    used = set()          # marker names already emitted (0.7.12, H21)
     dr = dict.fromkeys(keys, 0)
     opener = gzip.open if str(path).endswith(".gz") else open
     with opener(path, "rt") as f:
@@ -137,8 +138,18 @@ def iter_vcf(path, chunk=1, unphased="error", nmax=None):
                         "whole chromosome (e.g. population-based phasing) first"
                         % (path, ids[j], prev, ps, p[0], p[1]))
             G.append(row)
-            mk.append((p[0], p[2] if p[2] not in (".", "") else "%s:%s" % (p[0], p[1]),
-                       int(p[1]), p[3], p[4]))
+            nm = p[2] if p[2] not in (".", "") else "%s:%s" % (p[0], p[1])
+            if nm in used:
+                # 0.7.12 (H21): records whose ID is '.' at one position but with
+                # different ALT alleles used to receive the same derived name
+                # (chrom:pos), so two markers were reported under one label.
+                nm = "%s:%s:%s" % (p[0], p[1], p[4])
+                k = 2
+                while nm in used:
+                    nm = "%s:%s:%s#%d" % (p[0], p[1], p[4], k)
+                    k += 1
+            used.add(nm)
+            mk.append((p[0], nm, int(p[1]), p[3], p[4]))
             nkept += 1
             if len(G) >= chunk:
                 yield ids, np.array(G), mk, dr

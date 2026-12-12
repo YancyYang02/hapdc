@@ -1,5 +1,40 @@
 # Changelog
 
+## 0.7.12
+- **`ms --kernel AD` no longer reports a dominance share that the data cannot
+  identify.** The guard added in 0.7.1 compared the off-diagonal correlation of
+  the two kernels and refused above 0.999. That correlation is close to zero
+  both when the kernels are independent and when they coincide, so the guard
+  never fired in the case it was written for: a one-marker panel printed
+  `dominance share rho=1.000 (LRT 0.00)` and wrote a full anchor table, and a
+  five-marker panel reported a rho that moved with the random seed while the
+  likelihood-ratio statistic stayed at numerical zero. The decision now uses
+  `kernels.identifiability`: the two Gower-scaled kernels are compared after
+  unit-norm scaling, and the run stops when the dominance kernel has no
+  component outside the additive one (relative residual <= 1e-6, measured
+  ~1e-16 for equal, scaled and round-off-jittered kernels and >= 0.95 on every
+  real panel tried here) or when either kernel has numerical rank < 2. The
+  error says which condition failed, and no anchor table is written.
+- **A `rho` that the data do not estimate is now labelled as such.** Rank and
+  geometry are not enough: a two-marker panel passes the test above and still
+  printed `rho=1.000 (LRT 0.00)`, a value the optimiser landed on because the
+  profile likelihood is flat over the whole interval. The printed line now
+  carries the range of the profile over [0, 1] and says `rho is not estimated
+  from these data` when that range is below 2e-2 (measured 1e-3 with two
+  markers, 5e-4 with nine, 3.0 with the 60-marker panel). The computed value is
+  unchanged.
+- **`ms` validates the trait index.** An index past the prepared traits raised a
+  bare numpy `IndexError` with a traceback; a negative index wrapped around to
+  the last trait and ran a complete scan on a phenotype nobody asked for. Both
+  now stop with a message listing the prepared traits.
+- **Two VCF records at one position with ID `.` no longer share a marker name.**
+  Names fall back to `chrom:pos` when the ID is missing, so two records that
+  differ only in ALT were reported under one label. The analysis was unaffected
+  (only chromosome and position feed the scan); the label is what anchor tables
+  and figures show. The first record keeps `chrom:pos`, later ones are qualified
+  with the ALT allele.
+- Tests: `tests/test_v0712_fixes.py` (11 tests; 8 fail on 0.7.11).
+
 ## 0.7.11
 - **A directory written by hapdc 0.7.8 or earlier, re-prepped in place while
   `ms` reads it, no longer gives mislabelled results.** Such a `meta.json` has

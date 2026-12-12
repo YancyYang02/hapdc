@@ -442,6 +442,25 @@ def _memmap_npy(f):
     return np.memmap(f, dtype=dtype, mode="r", offset=off, shape=shape, order="F" if fortran else "C")
 
 
+def _check_trait_index(trait, Y, meta_j):
+    """Refuse a trait index outside the prepared columns (0.7.12, H20).
+
+    The index used to go straight into Y[:, trait]: too large raised a bare
+    numpy IndexError with a traceback, and a negative index wrapped around to
+    the last trait and silently ran a full scan on a phenotype nobody asked for.
+    """
+    names = list(meta_j.get("traits") or [])
+    ncol = int(Y.shape[1]) if Y.ndim == 2 else 0
+    if isinstance(trait, bool) or not isinstance(trait, (int, np.integer)):
+        raise SystemExit("trait index %r is not an integer (prepared traits: %s)"
+                         % (trait, ", ".join("%d=%s" % (i, t) for i, t in enumerate(names)) or "none"))
+    if trait < 0 or trait >= ncol:
+        raise SystemExit("trait index %d is out of range: the prep directory has %d trait column%s%s"
+                         % (trait, ncol, "" if ncol == 1 else "s",
+                            (" (%s)" % ", ".join("%d=%s" % (i, t) for i, t in enumerate(names)))
+                            if names else ""))
+
+
 def _check_prep_dir(data):
     """Refuse a prep directory that is incomplete or whose files do not belong
     together. Returns the parsed meta.json (checks only; `ms` uses _snapshot_prep)."""
@@ -851,19 +870,22 @@ def _build_kernels(a, Hall, hrow, chrom, idx, C, y):
     if m < 1:
         raise io.InputError("--kernel %s: no marker passes --kernel-thin %d and --kernel-maf %g" % (kind, thin, maf))
     KA, KD = KR.from_sums(A, m, D, dden)
-    rho, lrt = 0.0, 0.0
+    rho, lrt, span = 0.0, 0.0, 0.0
     if kind == "AD":
         # 0.7.1 (H17): the dominance share is identifiable only when the
         # dominance kernel differs from the additive one; with very few markers
         # (or one) the two coincide and any rho fits equally well.
-        iu = np.triu_indices(n, 1)
-        ka, kd = KA[iu], KD[iu]
-        r_ = (np.corrcoef(ka, kd)[0, 1] if ka.std() > 0 and kd.std() > 0 else 1.0)
-        if not np.isfinite(r_) or abs(r_) > 0.999:
-            raise io.InputError("--kernel AD: the dominance kernel is indistinguishable from the additive kernel "
-                                "(off-diagonal correlation %.4f on %d markers); the dominance share cannot be "
-                                "estimated. Use --kernel A, more markers (smaller --kernel-thin) or the prep GRM"
-                                % (r_, m))
+        # 0.7.12 (H19): decided by the rank and geometry of the kernel pair
+        # (kernels.identifiability), not by their off-diagonal correlation. With
+        # one marker the correlation is itself near zero, so 0.7.1's |r| > 0.999
+        # test let a single-marker panel print rho = 1.000 with LRT 0.00 instead
+        # of refusing, and with a handful of markers rho landed on an arbitrary
+        # interior grid value that moved with the seed.
+        idf = KR.identifiability(KA, KD)
+        if not idf["ok"]:
+            raise io.InputError("--kernel AD: the dominance share rho is not identifiable: %s. "
+                                "Use --kernel A, more markers (smaller --kernel-thin) or the prep GRM"
+                                % idf["reason"])
         yy = y[idx].astype(float)
         if a.transform == "int" and len(np.unique(yy)) > 2:
             from scipy.stats import rankdata, norm
@@ -871,10 +893,19 @@ def _build_kernels(a, Hall, hrow, chrom, idx, C, y):
         X = (np.ones((n, 1)) if C is None else
              np.column_stack([np.ones(n), core.standardize_covariates(C[idx])[0]]))
         fr = KR.fit_rho(KA, KD, yy, X)
-        rho, lrt = fr["rho"], fr["lrt"]
+        rho, lrt, span = fr["rho"], fr["lrt"], fr["span"]
     S, U = KR.eig(KR.combine(KA, KD, rho))
-    print("null kernel %s%s: %d markers (thin %d, maf > %g), dominance share rho=%.3f (LRT %.2f)"
-          % (kind, " LOCO" if a.loco else "", m, thin, maf, rho, lrt), flush=True)
+    line = ("null kernel %s%s: %d markers (thin %d, maf > %g), dominance share rho=%.3f (LRT %.2f)"
+            % (kind, " LOCO" if a.loco else "", m, thin, maf, rho, lrt))
+    if kind == "AD" and span < 1e-2:
+        # 0.7.12 (H19b): rank and geometry alone do not make rho informative.
+        # With two to nine markers the pair passes identifiability() and yet the
+        # profile likelihood is flat over the whole interval (LRT 1e-3 against
+        # 3.0 for a 60-marker panel), so the printed rho is a boundary the
+        # optimiser happened to land on, not an estimate. Say so next to it.
+        line += (" -- the profile likelihood is flat over [0, 1] (span %.1e): rho is not estimated "
+                 "from these data" % span)
+    print(line, flush=True)
     return dict(kind=kind, loco=bool(a.loco), A=A, m=m, D=D, dden=dden, rho=rho, rho_lrt=lrt,
                 thin=thin, maf=maf, S=S, U=U)
 
@@ -899,6 +930,7 @@ def _cmd_ms_run(a, out, meta_j, arr, M, time):
     io.check_unique(ids, "prep %s" % os.path.join(a.data, "meta.json"))
     Hall, Y, K, keep_rows, markers = arr["Hall"], arr["Y"], arr["K"], arr["keep_rows"], arr["markers"]
     _check_prep_shapes(a.data, meta_j, Hall, Y, K, keep_rows, markers)
+    _check_trait_index(a.trait, Y, meta_j)
     y = np.asarray(Y[:, a.trait], float)
     C = None
     cnames = []
