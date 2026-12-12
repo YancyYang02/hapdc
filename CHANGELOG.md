@@ -33,7 +33,8 @@
   (only chromosome and position feed the scan); the label is what anchor tables
   and figures show. The first record keeps `chrom:pos`, later ones are qualified
   with the ALT allele.
-- Tests: `tests/test_v0712_fixes.py` (11 tests; 8 fail on 0.7.11).
+- Tests: `tests/test_v0712_fixes.py` (10 tests, 12 cases; 9 cases fail on 0.7.11,
+  3 of them for the missing `kernels.identifiability`).
 
 ## 0.7.11
 - **A directory written by hapdc 0.7.8 or earlier, re-prepped in place while
