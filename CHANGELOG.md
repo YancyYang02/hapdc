@@ -1,5 +1,56 @@
 # Changelog
 
+## 0.7.13
+- **`--kernel A` no longer builds, or fails on, the dominance kernel it will not
+  use.** 0.7.12 always accumulated the dominance sums, so `K_D` could abort a run
+  for a panel on which `K_A` is perfectly well defined: with every individual
+  homozygous and allele frequency exactly 1/2, each dominance deviation is
+  -2p^2 = -2q^2 = -1/2 whatever the genotype, `K_D` is constant, and `gower`
+  raised "relationship kernel has no variation" from a kernel nobody asked for.
+  `_contrib(..., dominance=False)` now skips the W sums entirely, `from_sums`
+  returns `K_D = None` when none were accumulated, `combine` treats `None` as
+  rho = 0, and the LOCO path requests per-chromosome dominance sums only when a
+  dominance kernel exists. The no-variation message also names the kernel
+  ("additive" or "dominance"). On the panel above, `--kernel A` keeps all 8
+  markers and the scan runs; `--kernel AD` still stops, with "dominance kernel
+  has no variation".
+- **The dominance share is reported with a 95 % profile-likelihood interval, and
+  "not estimated" now means that interval covers [0, 1].** 0.7.12 decided it from
+  `span` = 2 (max - min) of the profile nll over a grid, which conflates "the
+  profile is flat" with "the profile is steep but the optimum sits at a
+  boundary": there the likelihood ratio at the optimum is 0 while span is large.
+  On the 60-marker panel in `tests/fixture071.py` span is 3.0 -- 150x the old
+  threshold -- while the likelihood ratio at the optimum is 0.00, so 0.7.12
+  printed a bare `dominance share rho=...` that cannot be told from an estimate.
+  `kernels.fit_rho` now finds the connected set of rho with
+  2 (nll(rho) - nll(rho_hat)) <= 3.841 on a grid of step 0.02 and bisects each
+  edge to about ci_step / 64, returning `ci_lo`, `ci_hi`, `ci_width`, `ci_step`,
+  `level`, `flat`, `n_eval`, the profile argmin as `rho_hat`, and `rho = None`
+  when `flat`. `span` is gone. The printed line is
+  `dominance share rho=0.62 (95% profile-likelihood interval [0.39, 0.81])` when
+  the share is estimable, and `dominance share rho=NA (95% profile-likelihood
+  interval [0.00, 1.00]; profile likelihood is flat over [0, 1])` followed by a
+  `warning: ... DominanceShareUnestimated ...` line otherwise, in which case the
+  scan runs on the additive kernel. The summary records `null_kernel.rho` (null
+  when unestimated -- not 0.0), `rho_estimated`, `rho_ci` and `rho_lrt`.
+- **`kernels.identifiability` diagnoses a non-finite kernel instead of raising.**
+  A NaN or infinity reached `np.linalg.matrix_rank`, whose SVD raised
+  `LinAlgError: SVD did not converge` out of `ms`. Finiteness of both kernels is
+  now checked before any norm or SVD: a non-finite entry returns `ok = False`
+  with a reason naming the kernel that holds it, and an all-zero kernel gets its
+  own message. `rank_a` / `rank_d` are `None` when they were never computed, so
+  a caller cannot mistake the place-holder for a rank.
+- Tests: `tests/test_v0713_fixes.py` (12 tests, 12 cases). The 0.7.12 test that
+  asserted a bare `dominance share rho=` on the 60-marker fixture is corrected:
+  that fixture's trait carries no dominance signal, so the honest output there is
+  the unestimated form, and the estimated form is covered on phenotypes that do
+  carry dominance variance (simulated rho = 0.9 recovered behind the CLI, and
+  rho = 0.8 at kernel level recovered as 0.62 with interval [0.39, 0.81]).
+- Tree: the source archive no longer carries four stray files that sat in the
+  0.7.12 source tree (`io.py`, `pyproject.toml.tmp`, `hapdc/cli.py.orig0713`,
+  `hapdc/kernels.py.orig0713`). None was imported or tested, and none was ever
+  in the GitHub repository; the package file list is unchanged.
+
 ## 0.7.12
 - **`ms --kernel AD` no longer reports a dominance share that the data cannot
   identify.** The guard added in 0.7.1 compared the off-diagonal correlation of

@@ -2,7 +2,7 @@
 
 Multi-scale haplotype and diplotype scan for genome-wide association.
 
-Current release: **0.7.12** ([releases](https://github.com/YancyYang02/hapdc/releases)).
+Current release: **0.7.13** ([releases](https://github.com/YancyYang02/hapdc/releases)).
 The version numbers quoted below mark when a behaviour changed, not what to
 install.
 

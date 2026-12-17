@@ -647,8 +647,11 @@ def _ms_chrom(ch):
     if kd is not None and kd["loco"]:
         # LOCO: genome-wide sums minus this chromosome's own contribution
         from . import kernels as KR
-        A_c, m_c, D_c, dd_c = KR._contrib(H, cols, kd["thin"], kd["maf"])
-        KA, KD = KR.from_sums(kd["A"] - A_c, kd["m"] - m_c, kd["D"] - D_c, kd["dden"] - dd_c)
+        has_dom = kd["D"] is not None
+        A_c, m_c, D_c, dd_c = KR._contrib(H, cols, kd["thin"], kd["maf"], dominance=has_dom)
+        D_tot = None if not has_dom else kd["D"] - D_c
+        KA, KD = KR.from_sums(kd["A"] - A_c, kd["m"] - m_c, D_tot,
+                              0.0 if not has_dom else kd["dden"] - dd_c)
         S_, U_ = KR.eig(KR.combine(KA, KD, kd["rho"]))
     sc = scan.Scan(H, meta, U_, S_, g["yt"], minf=a.minf, minc=a.minc, covar=g["C"],
                    covar_policy="error")
@@ -860,17 +863,25 @@ def _build_kernels(a, Hall, hrow, chrom, idx, C, y):
     thin, maf = int(a.kernel_thin), float(a.kernel_maf)
     kind = "A" if a.kernel in ("prep", "A") else "AD"
     n = len(idx)
-    A = np.zeros((n, n)); D = np.zeros((n, n)); m = 0; dden = 0.0
+    # 0.7.13 (H22): only accumulate the dominance sums when a dominance kernel
+    # was asked for. A data set whose dominance kernel has no variation (every
+    # individual homozygous, allele frequency 1/2: the dominance deviation is
+    # -1/2 whatever the genotype) used to abort `--kernel A` from a kernel that
+    # run never used.
+    use_dom = kind == "AD"
+    A = np.zeros((n, n)); D = np.zeros((n, n)) if use_dom else None; m = 0; dden = 0.0
     for ch in dict.fromkeys(chrom.tolist()):
         cols = np.where(chrom == ch)[0]
         blk = np.asarray(Hall[:, cols[0]:cols[-1] + 1])
         H = np.ascontiguousarray(blk[hrow][:, cols - cols[0]])
-        a_, m_, d_, dd_ = KR._contrib(H, cols, thin, maf)
-        A += a_; m += m_; D += d_; dden += dd_
+        a_, m_, d_, dd_ = KR._contrib(H, cols, thin, maf, dominance=use_dom)
+        A += a_; m += m_; dden += dd_
+        if d_ is not None:
+            D += d_
     if m < 1:
         raise io.InputError("--kernel %s: no marker passes --kernel-thin %d and --kernel-maf %g" % (kind, thin, maf))
     KA, KD = KR.from_sums(A, m, D, dden)
-    rho, lrt, span = 0.0, 0.0, 0.0
+    rho, rho_hat, lrt, ci, flat = 0.0, None, 0.0, None, False
     if kind == "AD":
         # 0.7.1 (H17): the dominance share is identifiable only when the
         # dominance kernel differs from the additive one; with very few markers
@@ -893,21 +904,33 @@ def _build_kernels(a, Hall, hrow, chrom, idx, C, y):
         X = (np.ones((n, 1)) if C is None else
              np.column_stack([np.ones(n), core.standardize_covariates(C[idx])[0]]))
         fr = KR.fit_rho(KA, KD, yy, X)
-        rho, lrt, span = fr["rho"], fr["lrt"], fr["span"]
+        rho_hat, lrt, flat = fr["rho_hat"], fr["lrt"], fr["flat"]
+        ci = (fr["ci_lo"], fr["ci_hi"])
+        # 0.7.13 (H23): "not estimated" is decided by whether the 95 % profile
+        # likelihood interval covers [0, 1], not by span = 2 (max - min) of the
+        # profile nll, which is also large when the profile is steep and the
+        # optimum sits at a boundary -- the case that still printed a bare point
+        # estimate. When rho is not estimated the scan runs on the additive
+        # kernel: no value of rho is supported over any other.
+        rho = 0.0 if flat else rho_hat
     S, U = KR.eig(KR.combine(KA, KD, rho))
-    line = ("null kernel %s%s: %d markers (thin %d, maf > %g), dominance share rho=%.3f (LRT %.2f)"
-            % (kind, " LOCO" if a.loco else "", m, thin, maf, rho, lrt))
-    if kind == "AD" and span < 1e-2:
-        # 0.7.12 (H19b): rank and geometry alone do not make rho informative.
-        # With two to nine markers the pair passes identifiability() and yet the
-        # profile likelihood is flat over the whole interval (LRT 1e-3 against
-        # 3.0 for a 60-marker panel), so the printed rho is a boundary the
-        # optimiser happened to land on, not an estimate. Say so next to it.
-        line += (" -- the profile likelihood is flat over [0, 1] (span %.1e): rho is not estimated "
-                 "from these data" % span)
+    line = ("null kernel %s%s: %d markers (thin %d, maf > %g)"
+            % (kind, " LOCO" if a.loco else "", m, thin, maf))
+    if kind == "AD" and flat:
+        line += (" -- dominance share rho=NA (LRT %.2f): the profile likelihood is flat over "
+                 "[0, 1] (95%% profile-likelihood interval [%.2f, %.2f]); rho is not estimated "
+                 "from these data, the additive kernel is used" % (lrt, ci[0], ci[1]))
+    elif kind == "AD":
+        line += (" -- dominance share rho=%.3f (LRT %.2f), 95%% profile-likelihood interval "
+                 "[%.3f, %.3f]" % (rho, lrt, ci[0], ci[1]))
     print(line, flush=True)
+    if kind == "AD" and flat:
+        print("warning: DominanceShareUnestimated -- the dominance share rho is not estimated from "
+              "these data (95% profile-likelihood interval covers [0, 1]); the scan uses the "
+              "additive kernel (rho = 0)", flush=True)
     return dict(kind=kind, loco=bool(a.loco), A=A, m=m, D=D, dden=dden, rho=rho, rho_lrt=lrt,
-                thin=thin, maf=maf, S=S, U=U)
+                rho_hat=rho_hat, rho_estimated=not flat, rho_ci=ci,
+                rho_report=None if flat else rho, thin=thin, maf=maf, S=S, U=U)
 
 
 def _cmd_ms(a):
@@ -1007,7 +1030,12 @@ def _cmd_ms_run(a, out, meta_j, arr, M, time):
                          "not raised to the selected power)")
     if getattr(a, "kernel", "prep") != "prep":
         kern = _build_kernels(a, Hall, hrow, chrom, idx, C, y)
-        kinfo = dict(kernel=kern["kind"], loco=kern["loco"], rho=kern["rho"], rho_lrt=kern["rho_lrt"],
+        # rho_report is None when the interval covers [0, 1]: the scan still runs
+        # on the additive kernel, but the summary must not claim an estimate.
+        kinfo = dict(kernel=kern["kind"], loco=kern["loco"], rho=kern["rho_report"],
+                     rho_lrt=kern["rho_lrt"], rho_estimated=kern["rho_estimated"],
+                     rho_ci=(None if kern["rho_ci"] is None else [float(kern["rho_ci"][0]),
+                                                                  float(kern["rho_ci"][1])]),
                      thin=kern["thin"], maf=kern["maf"], n_markers_kernel=int(kern["m"]))
         S, U = kern.pop("S"), kern.pop("U")
     tname = a.trait_name or meta_j["traits"][a.trait]

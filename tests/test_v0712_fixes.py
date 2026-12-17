@@ -8,6 +8,7 @@ H20: `ms` validates the trait index instead of raising a numpy IndexError, and a
 H21: VCF records without an ID that share a position get unique marker names.
 """
 import contextlib
+import re
 import io as _io
 import json
 import sys
@@ -88,15 +89,21 @@ def test_single_marker_ad_panel_is_refused(tmp_path):
 
 
 def test_full_panel_ad_kernel_still_runs(tmp_path):
+    """0.7.13: this panel's trait has no dominance signal, so the profile
+    likelihood is flat and rho is reported as not estimated. 0.7.12 asserted a
+    bare "dominance share rho=" here on the assumption that 60 markers give the
+    profile curvature; measured, the likelihood ratio at the optimum is 0.00, so
+    the point estimate it printed was the grid argmin with nothing behind it.
+    The estimated branch is covered in test_v0713_fixes.py, on a phenotype that
+    carries dominance variance."""
     A = F.analysis()
     rc, out, err = run_capture(["ms", A["prep"], tmp_path / "o", 0, "--kernel", "AD",
                                 "--jobs", "1"] + F.MS_OPTS)
     assert rc == 0, (out, err)
     assert "null kernel AD: 60 markers" in out
-    assert "dominance share rho=" in out
-    # 60 markers carry real curvature in the profile likelihood, so rho is an
-    # estimate here and the flat-profile note must not appear
-    assert "profile likelihood is flat" not in out
+    assert "dominance share rho=NA" in out
+    assert "profile likelihood is flat over [0, 1]" in out
+    assert re.search(r"95% profile-likelihood interval \[0\.0+, 1\.0+\]", out), out
     assert (tmp_path / "o" / "y.anchors.tsv").exists()
 
 
