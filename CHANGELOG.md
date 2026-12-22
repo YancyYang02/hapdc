@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.7.14
+- Added opt-in Linux `ms --anchor-jobs N` for parallel association discovery
+  within a chromosome. The parent builds the full chromosome's LD blocks,
+  anchors and null-model state once; workers evaluate the existing batches at
+  one BLAS thread each. The original order, statistics, outputs and default
+  (serial within each chromosome) are preserved. Requests exceeding available
+  CPUs or batches are capped and the actual count is printed. Not compatible
+  with nested chromosome parallelism or `--dominance`; use `--anchor-jobs 1`
+  on Windows and macOS. Memory use can grow with worker caches.
+- Fixed residual worker BLAS settings when calling the Python CLI repeatedly
+  in one process.
+
 ## 0.7.13
 - **`--kernel A` no longer builds, or fails on, the dominance kernel it will not
   use.** 0.7.12 always accumulated the dominance sums, so `K_D` could abort a run

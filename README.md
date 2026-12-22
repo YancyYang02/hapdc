@@ -2,7 +2,7 @@
 
 Multi-scale haplotype and diplotype scan for genome-wide association.
 
-Current release: **0.7.13** ([releases](https://github.com/YancyYang02/hapdc/releases)).
+Current release: **0.7.14** ([releases](https://github.com/YancyYang02/hapdc/releases)).
 The version numbers quoted below mark when a behaviour changed, not what to
 install.
 
@@ -56,6 +56,16 @@ matrix into one directory. `ms` reads that directory and writes, for the trait
 named in the phenotype header, `<trait>.anchors.tsv` and
 `<trait>.summary.json`. `--jobs N` scans N chromosomes in parallel and returns
 the same result as `--jobs 1` (parallel mode uses `fork`, so Linux or macOS).
+For a single large chromosome on **Linux**, use chromosome-local workers:
+`hapdc ms prep ms_chr22 0 --chrom 22 --jobs 1 --threads 1 --anchor-jobs 4 --chunk 128`.
+Available workers are capped by the number of anchor batches and the available
+CPUs (including CPU affinity and Slurm limits); the actual count is logged.
+`--anchor-jobs` defaults to one, requires `--jobs 1` and one BLAS thread, and
+does not parallelize `prep`, LRD (`--dominance`), or permutation scans. Workers
+inherit the complete chromosome and return the original batch results in
+anchor order; thresholds and reported statistics are unchanged. Worker
+caches can increase memory use. Use the same `--chunk` in timed serial and
+parallel runs, and tune it rather than assuming a speedup.
 `--chrom 1,2` restricts the scan; `1` and `chr1` name the same chromosome, and
 a name not present in the data stops the run.
 

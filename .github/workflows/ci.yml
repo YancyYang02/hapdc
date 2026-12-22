@@ -45,6 +45,10 @@ jobs:
           v_cff=$(grep -E '^version:' CITATION.cff | awk '{print $2}' | tr -d '\r')
           echo "package=$v_pkg citation=$v_cff"
           test "$v_pkg" = "$v_cff"
+          v_zenodo=$(python -c "import json; print(json.load(open('.zenodo.json'))['version'])")
+          v_dist=$(python -c "from importlib.metadata import version; print(version('hapdc'))")
+          test "$v_pkg" = "$v_zenodo"
+          test "$v_pkg" = "$v_dist"
       - name: regression tests
         run: python -m pytest -q tests
       - name: selftest (M association pipeline)

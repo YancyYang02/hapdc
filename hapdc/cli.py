@@ -617,6 +617,102 @@ def _limit_blas(n):
         return None
 
 
+_ANCHOR_CTX = None
+
+
+def _anchor_cpu_budget():
+    """Upper bound from OS affinity and the Slurm allocation, not node size."""
+    limits = [os.cpu_count() or 1]
+    if hasattr(os, "sched_getaffinity"):
+        try:
+            limits.append(len(os.sched_getaffinity(0)))
+        except OSError:
+            pass
+    for key in ("SLURM_CPUS_PER_TASK", "SLURM_CPUS_ON_NODE"):
+        raw = os.environ.get(key, "")
+        if raw.isdecimal() and int(raw) > 0:
+            limits.append(int(raw))
+    return max(1, min(limits))
+
+
+def _validate_anchor_parallel(a):
+    n = getattr(a, "anchor_jobs", 1)
+    if n < 1:
+        raise SystemExit("--anchor-jobs must be at least 1")
+    if n == 1:
+        return
+    if getattr(a, "jobs", 1) != 1:
+        raise SystemExit("--anchor-jobs > 1 requires --jobs 1; choose one parallel axis")
+    if getattr(a, "threads", 0) not in (0, 1):
+        raise SystemExit("--anchor-jobs > 1 requires --threads 1 (or the default)")
+    if getattr(a, "dominance", None):
+        raise SystemExit("--anchor-jobs > 1 is for the discovery scan, not --dominance")
+    if a.chunk < 1:
+        raise SystemExit("--chunk must be at least 1")
+    import multiprocessing as mp
+    if not sys.platform.startswith("linux") or "fork" not in mp.get_all_start_methods():
+        raise SystemExit("--anchor-jobs > 1 requires Linux fork; use --anchor-jobs 1 on this platform")
+    if mp.current_process().daemon:
+        raise SystemExit("--anchor-jobs > 1 cannot start workers in a daemon process")
+
+
+def _ms_anchor_block(sc, anc, ch, p, cols, lo, hi):
+    """One unchanged numerical batch; always references the whole chromosome."""
+    from . import ms as M
+    rows = []
+    r = M.ms_scan(sc, anc, which=range(lo, hi), variants=("M",), nadd=True, nadds=False,
+                  components=True)
+    for k, i in enumerate(r["which"]):
+        a0, e0, _ = anc[i]; bu = r["best_unit"]["M"][k]
+        bs = str(r["best_scale"]["M"][k])
+        # Row layout (ROW_*): chrom, start_bp, end_bp, n_markers, P (statistic
+        # M), lead_scale, lead_unit_start, lead_unit_end, P_nonadditive,
+        # first_marker, last_marker (0-based indices into the prep marker
+        # list: the anchor identity, unique even when markers share a bp
+        # position), testable (0 = no unit of the anchor could be tested),
+        # then (0.7.2) lead_component and the component-only anchor
+        # p-values P_SNP, P_A_joint, P_CELL_F, P_SACAT, P_NADD_F, P_MODEMAX
+        # (descriptive; see ms.ms_scan(components=True)).
+        rows.append((ch, int(p[a0]), int(p[e0 - 1]), e0 - a0, _pfloor(float(r["P_MS"]["M"][k, 0])),
+                     bs, int(p[bu[0]]), int(p[max(bu[1] - 1, 0)]),
+                     _pfloor(float(r["P_NADD"][k, 0])), int(cols[a0]), int(cols[e0 - 1]), int(bs != "none"),
+                     str(r["lead_component"][k]))
+                    + tuple(_pfloor(float(r["P_COMP"][q][k])) for q in M.COMP_LABELS))
+    return rows
+
+
+def _anchor_worker(bounds):
+    return _ms_anchor_block(*_ANCHOR_CTX, *bounds)
+
+
+def _parallel_anchor_rows(sc, anc, ch, p, cols, a):
+    import multiprocessing as mp
+    from concurrent.futures import ProcessPoolExecutor
+    # Mandatory for this fast path: cap already-loaded native BLAS *before fork*.
+    from threadpoolctl import threadpool_limits
+    global _ANCHOR_CTX
+    ranges = [(lo, min(lo + a.chunk, len(anc))) for lo in range(0, len(anc), a.chunk)]
+    workers = min(a.anchor_jobs, len(ranges), _anchor_cpu_budget())
+    print("chr %s: %d anchor batch(es), %d worker(s), 1 BLAS thread/worker, chunk=%d" %
+          (ch, len(ranges), workers, a.chunk), file=sys.stderr, flush=True)
+    if workers == 0:
+        return []
+    with threadpool_limits(limits=1):
+        if workers == 1:
+            return [r for lo, hi in ranges for r in _ms_anchor_block(sc, anc, ch, p, cols, lo, hi)]
+        # Only small index pairs and result rows travel through the queue.
+        # Fork inherits the full Scan (including LOCO/covariates), anchors and
+        # coordinates copy-on-write. Per-worker rotation caches remain private.
+        _ANCHOR_CTX = (sc, anc, ch, p, cols)
+        try:
+            with ProcessPoolExecutor(max_workers=workers, mp_context=mp.get_context("fork")) as pool:
+                # map yields submission order, regardless of completion order;
+                # raises for both Python exceptions and an abruptly exited worker.
+                return [row for batch in pool.map(_anchor_worker, ranges, chunksize=1) for row in batch]
+        finally:
+            _ANCHOR_CTX = None
+
+
 def _ms_chrom(ch):
     """Scan one chromosome; reads shared inputs from _MS_CTX (fork-inherited)."""
     from . import ms as M
@@ -661,26 +757,12 @@ def _ms_chrom(ch):
         from . import lrd as LR
         recs = LR.chrom_records(sc, anc, cols, dom["loci"].get(ch, []), dom["B"], a.seed, pos=p)
         return ch, recs, len(cols), len(anc)
-    rows = []
-    for lo in range(0, len(anc), a.chunk):
-        r = M.ms_scan(sc, anc, which=range(lo, min(lo + a.chunk, len(anc))), variants=("M",), nadd=True, nadds=False,
-                      components=True)
-        for k, i in enumerate(r["which"]):
-            a0, e0, _ = anc[i]; bu = r["best_unit"]["M"][k]
-            bs = str(r["best_scale"]["M"][k])
-            # Row layout (ROW_*): chrom, start_bp, end_bp, n_markers, P (statistic
-            # M), lead_scale, lead_unit_start, lead_unit_end, P_nonadditive,
-            # first_marker, last_marker (0-based indices into the prep marker
-            # list: the anchor identity, unique even when markers share a bp
-            # position), testable (0 = no unit of the anchor could be tested),
-            # then (0.7.2) lead_component and the component-only anchor
-            # p-values P_SNP, P_A_joint, P_CELL_F, P_SACAT, P_NADD_F, P_MODEMAX
-            # (descriptive; see ms.ms_scan(components=True)).
-            rows.append((ch, int(p[a0]), int(p[e0 - 1]), e0 - a0, _pfloor(float(r["P_MS"]["M"][k, 0])),
-                         bs, int(p[bu[0]]), int(p[max(bu[1] - 1, 0)]),
-                         _pfloor(float(r["P_NADD"][k, 0])), int(cols[a0]), int(cols[e0 - 1]), int(bs != "none"),
-                         str(r["lead_component"][k]))
-                        + tuple(_pfloor(float(r["P_COMP"][q][k])) for q in M.COMP_LABELS))
+    if getattr(a, "anchor_jobs", 1) > 1:
+        rows = _parallel_anchor_rows(sc, anc, ch, p, cols, a)
+    else:
+        rows = []
+        for lo in range(0, len(anc), a.chunk):
+            rows.extend(_ms_anchor_block(sc, anc, ch, p, cols, lo, min(lo + a.chunk, len(anc))))
     return ch, rows, len(cols), len(anc)
 
 
@@ -935,6 +1017,7 @@ def _build_kernels(a, Hall, hrow, chrom, idx, C, y):
 
 def _cmd_ms(a):
     """Multi-scale anchor scan with anchor statistic M; Bonferroni over anchors."""
+    _validate_anchor_parallel(a)
     from . import ms as M
     import time
     out = _mkout(a.out)
@@ -1086,6 +1169,8 @@ def _cmd_ms_run(a, out, meta_j, arr, M, time):
     if dom is not None and not chroms:
         print("dominance mode: no significant loci; nothing to characterise", flush=True)
     jobs = max(1, min(int(getattr(a, "jobs", 1) or 1), len(chroms)))
+    # cli.main may be called repeatedly; do not inherit a previous call's BLAS limit.
+    _MS_CTX.clear()
     if jobs == 1:
         _MS_CTX.update(ctx)
         for ch in chroms:
@@ -1911,6 +1996,9 @@ def main(argv=None):
     q.add_argument("--minc", type=int, default=5)
     q.add_argument("--chunk", type=int, default=500, help="anchors per batch (memory)")
     q.add_argument("--jobs", type=int, default=1, help="chromosomes scanned in parallel (POSIX fork); results identical to --jobs 1")
+    q.add_argument("--anchor-jobs", type=int, default=1,
+                   help="opt-in Linux fork workers for anchor batches within a chromosome (discovery ms only); "
+                        "use --jobs 1 --threads 1 and enough --chunk batches to occupy the workers")
     q.add_argument("--threads", type=int, default=0, help="BLAS threads per worker (default 1; more threads give no speed-up for hapdc's small per-unit matrices)")
     q.add_argument("--trait-name", default=None)
     q.add_argument("--kernel-power", choices=["auto", "1"], default="1",
